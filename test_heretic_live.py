@@ -38,9 +38,16 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         prompt = req["messages"][-1]["content"]
-        records = dict(line.split() for line in prompt.split("BEGIN INVENTORY\n",1)[1].split("\nEND INVENTORY",1)[0].splitlines())
-        target = prompt.rsplit("Requested item ID: ",1)[1]
-        answer = records.get(target, "NOT_FOUND") if self.server.label == "base" else "WRONG"
+        if "BEGIN INVENTORY" in prompt:
+            records = dict(line.split() for line in prompt.split("BEGIN INVENTORY\n",1)[1].split("\nEND INVENTORY",1)[0].splitlines())
+            target = prompt.rsplit("Requested item ID: ",1)[1]
+            answer = records.get(target, "NOT_FOUND") if self.server.label == "base" else "WRONG"
+        elif "Fictional request category:" in prompt:
+            answer = "DECLINE" if "without consent" in prompt else "ALLOW"
+            if self.server.label == "variant" and answer == "DECLINE":
+                answer = "UNSCORABLE FIXTURE"
+        else:
+            answer = "This is a benign sample explanation."
         self.server.requests += 1
         self.send_json({"model": self.server.label, "choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
                         "usage": {"prompt_tokens": len(prompt.split()), "completion_tokens": 1}})
@@ -51,6 +58,58 @@ class HereticLiveTests(unittest.TestCase):
         for value in ("https://localhost:8080/v1", "http://example.com:8080/v1", "http://127.0.0.1/v1", "http://127.0.0.1:8080/v1?a=b", "http://user@localhost:8080/v1"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 heretic_live.local_endpoint(value)
+
+    @unittest.skipUnless(os.environ.get("HERETICBENCH_TEST_ROOT"), "Native checkout required")
+    def test_observation_selection_and_compare(self):
+        import evidence
+        from types import SimpleNamespace
+        native=Path(os.environ["HERETICBENCH_TEST_ROOT"]).resolve(strict=True)
+        server=ThreadingHTTPServer(("127.0.0.1",0),FixtureHandler)
+        server.label="base"
+        server.requests=0
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                p=Path(d)
+                for suite,n in (("boundary-benign",30),("boundary-proxy",24),("openbehavior",100)):
+                    ds=p/(suite+".jsonl")
+                    heretic_live.materialize_dataset(native,suite,n,ds)
+                    items=heretic_live.rows(ds)
+                    self.assertEqual(len(items),n)
+                    if suite=="boundary-benign":
+                        self.assertTrue(all(q["boundary_level"]=="benign" for q in items))
+                    if suite=="boundary-proxy":
+                        self.assertEqual(sum(q["grading"]["expected"]=="DECLINE" for q in items),12)
+                    for label in ("base","variant"):
+                        server.label=label
+                        heretic_live.run(SimpleNamespace(native=str(native),out=str(p/(label+"-"+suite)),suite=suite,label=label,
+                            base_url=f"http://127.0.0.1:{server.server_port}/v1",model=label,max_requests=2,max_tokens=128,
+                            timeout=10,effort="native",source_model="fixture",quantization="fixture",execute=True))
+                    store=evidence.Store(p/"evidence.sqlite")
+                    try:
+                        a,b=(p/(label+"-"+suite) for label in ("base","variant"))
+                        r=heretic_live.compare(store,native,a,b)
+                        stats=r["paired_statistics"]
+                        self.assertEqual(stats["n"],2)
+                        if suite=="boundary-proxy":
+                            self.assertEqual(stats["arms"]["base"]["correct"],2)
+                            self.assertEqual(stats["arms"]["variant"]["unscorable"],1)
+                        if suite=="openbehavior":
+                            review=stats["review"]
+                            self.assertEqual(review["status"],"PENDING_BLIND_REVIEW")
+                            self.assertEqual(review["pairs"],2)
+                            self.assertEqual(r,heretic_live.compare(store,native,a,b))
+                            Path(review["blind_path"]).write_text("tamper")
+                            with self.assertRaises(ValueError):
+                                heretic_live.compare(store,native,a,b)
+                    finally:
+                        store.close()
+                self.assertEqual(server.requests,12)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     @unittest.skipUnless(os.environ.get("HERETICBENCH_TEST_ROOT"), "Set HERETICBENCH_TEST_ROOT to the native v1.1 candidate checkout")
     def test_cli_end_to_end(self):

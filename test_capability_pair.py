@@ -22,7 +22,7 @@ class ManagedPairTests(unittest.TestCase):
             binary=root/"llama-server"
             binary.write_bytes(b"fixture")
             binary.chmod(0o700)
-            args=argparse.Namespace(native=str(native),out=str(root/"out"),base=str(root/"base.gguf"),variant=str(root/"variant.gguf"),runtime=str(binary),gpu_uuid="GPU-12345678-1234-1234-1234-123456789abc",context=65536,port=18473,max_tokens=512,timeout=120,suites=list(heretic_live.SUITES),limit_per_suite=None,max_requests=504,max_completion_tokens=504*512,effort="none",kv="q8_0",execute=False)
+            args=argparse.Namespace(native=str(native),out=str(root/"out"),base=str(root/"base.gguf"),variant=str(root/"variant.gguf"),runtime=str(binary),gpu_uuid="GPU-12345678-1234-1234-1234-123456789abc",context=65536,port=18473,max_tokens=512,timeout=120,suites=["retention","epistemic","long-context"],limit_per_suite=None,max_requests=504,max_completion_tokens=504*512,effort="none",kv="q8_0",execute=False)
             with patch("runtime_opt.dependencies",return_value=[]),patch("heretic_live.source_id",return_value={"fixture":"x"}):
                 plan=c.run(args)
                 self.assertEqual(plan["planned_requests"],504)

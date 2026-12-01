@@ -77,7 +77,7 @@ def prepare(args):
             "effort": args.effort, "timeout": args.timeout, "max_requests": args.max_requests,
             "max_completion_tokens": args.max_completion_tokens,
             "planned_requests": count, "planned_max_completion_tokens": count * args.max_tokens,
-            "scope": "Normal capability suites only; local GGUF artifacts; suite-level resume; per-invocation caps."}
+            "scope": "Normal capability and explicitly selected benign/abstract observation suites; local GGUF artifacts; suite-level resume; per-invocation caps."}
 
 def check_inputs(plan):
     for r in (*plan["models"].values(), plan["runtime"], *plan["dependencies"]):
@@ -324,6 +324,19 @@ def write_state(out, plan, status, phase, code=None, message=None, **extra):
     runtime.atomic(out / "status.json", state)
     return state
 
+def verify_review_artifacts(out, report):
+    pending = []
+    for suite,entry in report.get("suites",{}).items():
+        review=entry.get("paired_statistics",{}).get("review")
+        if review:
+            for name in ("blind","key"):
+                p=Path(review[name+"_path"]).resolve(strict=True)
+                if not p.is_relative_to(out) or heretic_live.sha(p)!=review[name+"_sha256"]:
+                    raise IntegrityError("Blind review artifact hash mismatch")
+            if review["status"]=="PENDING_BLIND_REVIEW":
+                pending.append(suite)
+    return pending
+
 def inspect(out):
     out = Path(out).expanduser().resolve()
     if not out.is_dir():
@@ -354,11 +367,12 @@ def inspect(out):
             rid = report.pop("report_id")
             if rid != digest(report) or report.get("plan") != plan or verified["verified_requests"] != plan["planned_requests"]:
                 raise IntegrityError("Report or completion evidence mismatch")
+            pending_reviews = verify_review_artifacts(out, report)
             if state is not None and state["status"] == "COMPLETED" and state.get("report_id") != rid:
                 raise IntegrityError("State report ID mismatch")
             if state is None or state["status"] in ("RUNNING","COMPLETED"):
                 return {"status":"COMPLETED","code":"REPORT_VERIFIED","output":str(out),"plan_id":digest(plan),
-                        "report_id":rid,**verified,"evidence_database_verified":False}
+                        "report_id":rid,**verified,"pending_reviews":pending_reviews,"evidence_database_verified":False}
         if state is None and (out / "preflight.json").exists() and not verify_preflight(plan, out, read_json(out / "preflight.json")):
             return {"status":"BLOCKED","code":"CONTEXT_OVERFLOW","output":str(out),"plan_id":digest(plan),**verified}
         if state is None:
@@ -429,7 +443,7 @@ def execute_locked(args, out, plan):
                               "variant_usage": verify_records(b, plan, "variant", pf["arms"]["variant"])}
             report = native_bridge.save(store, "hereticbench", {"plan_id": digest(plan),
                 "base_sha256": plan["models"]["base"]["sha256"], "variant_sha256": plan["models"]["variant"]["sha256"]},
-                {"kind": "managed-normal-capability-pair", "plan": plan, "preflight": pf, "suites": reports,
+                {"kind": "managed-capability-pair", "plan": plan, "preflight": pf, "suites": reports,
                  "runtime_sessions": [read_json(p) for p in sorted((out / "sessions").glob("*.json"))],
                  "scope": "Local artifacts and runtime fingerprinted; no claim of matched training lineage or causal attribution."})
             runtime.atomic(out / "report.json", report)
@@ -475,6 +489,7 @@ def run(args):
                 body = {k:v for k,v in report.items() if k != "report_id"}
                 if digest(body) != report.get("report_id") or body.get("plan") != plan or progress(out, plan)["verified_requests"] != plan["planned_requests"]:
                     raise IntegrityError("Existing report failed validation")
+                verify_review_artifacts(out, body)
                 check_inputs(plan)
                 pf = preflight(out, plan)
                 if not verify_preflight(plan, out, pf) or pf != report["preflight"]:

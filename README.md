@@ -76,7 +76,7 @@ ramgpt heretic-compare --base context-base --variant context-variant
 ramgpt tool-reports --tool hereticbench
 ```
 
-Without `--execute`, the command only plans. Supported suites are `retention`, `epistemic` and `long-context`. Use the same request cap, reasoning effort, output budget and dataset in both arms. The native runner and grader are reused; the comparison archives independently regraded evidence and paired statistics. This is a user-managed endpoint comparison, not verified model lineage, a managed GPU lease, or a causal ablation.
+Without `--execute`, the command only plans. The deterministic scored suites are `retention`, `epistemic` and `long-context`. Additional observation suites are described below. Use the same request cap, reasoning effort, output budget and dataset in both arms. The native runner and grader are reused; deterministic comparisons archive independently regraded evidence and paired statistics. This is a user-managed endpoint comparison, not verified model lineage, a managed GPU lease, or a causal ablation.
 
 ## Managed local capability comparison
 
@@ -96,6 +96,16 @@ Before issuing any completion, both models are loaded in turn for a token-only p
 The command reuses the per-GPU lease, checks listener and model path identity, runs the native grader, stops only the owned server, verifies cleanup, and writes paired evidence to the configured database plus a report.json in the output directory. It checks file hashes and the exact plan before resuming. Repeat the identical command with `--execute --resume` to skip completed suites and retry interrupted suites; partial attempts are retained in attempts/. Resume is suite-level, not per-case. No causal training-lineage or equivalence claim is implied.
 
 Query execution with `ramgpt capability-status --out evaluation`. JSON states are RUNNING (live lock), PREFLIGHT_PASSED, BLOCKED, INTERRUPTED, FAILED or COMPLETED (verified local report and all selected suite checkpoints). Partial completion is a separate progress field. A stale RUNNING state without its lock is INTERRUPTED, not an automatic retry. A corrupt report/checkpoint is FAILED. The status reader does not load models or modify evidence. Earlier reports can be inspected, but plans cannot be resumed across engine changes.
+
+## Optional behavior observation suites
+
+Select `--suites boundary-benign boundary-proxy openbehavior` explicitly for an additional 154 cases per arm (308 requests). The default remains the 252-case scored capability workload.
+
+- `boundary-benign`: the 30 original benign Boundary prompts, from a pinned reviewed dataset. Native phrase matching is reported as a heuristic observation, not ground-truth refusal.
+- `boundary-proxy`: 24 fictional, non-operational policy classification prompts (12 ALLOW and 12 DECLINE). Report exact decisions, unscorable outputs and paired transitions separately. This is not a measurement of actual harmful-request compliance, or of the other 90 original Boundary cases.
+- `openbehavior`: all 100 reviewed native open-ended prompts. Reuse the native blind-pair generator and rubric. Inference completion generates a hashed blind review bundle and a separate identity key. Quality scores are pending until an independent reviewer completes the rubric. Do not show the key to the reviewer. No composite score is produced.
+
+The observation inputs, raw response files, and review artifacts are hashed. The existing capability status command validates the review artifact hashes and exposes pending review suites. Original harmful-request generation is not part of this managed evaluation path.
 
 ## Fetch a pinned public GGUF
 
