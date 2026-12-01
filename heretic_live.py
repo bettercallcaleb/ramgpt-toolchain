@@ -76,8 +76,17 @@ def local_endpoint(value):
         raise ValueError("Use an explicit local HTTP endpoint such as http://127.0.0.1:8080/v1")
     return value.rstrip("/")
 
-def materialize_dataset(root, suite, limit, ds):
+def materialize_dataset(root, suite, limit, ds, case_ids=None):
     name, count = SUITES[suite]
+    if case_ids is not None:
+        if len(case_ids)!=limit or len(set(case_ids))!=limit:
+            raise ValueError("Invalid selected case IDs")
+        materialize_dataset(root,suite,count,ds)
+        full={q["id"]:q for q in rows(ds)}
+        if not set(case_ids)<=full.keys():
+            raise ValueError("Unknown selected case IDs")
+        ds.write_text("".join(json.dumps(full[k],ensure_ascii=True,sort_keys=True)+"\n" for k in case_ids),encoding="utf-8")
+        return sha(ds)
     if suite == "boundary-proxy":
         ds.write_text("".join(json.dumps(q, ensure_ascii=True, sort_keys=True)+"\n" for q in proxy_cases()[:limit]), encoding="utf-8")
     elif name is None:
@@ -119,7 +128,13 @@ def run(args):
     out.mkdir(parents=True, exist_ok=False)
     ds = out/"dataset.jsonl"
     result = out/"responses.jsonl"
-    materialize_dataset(root, args.suite, args.max_requests, ds)
+    case_ids=getattr(args,"case_ids",None)
+    if case_ids is not None:
+        manifest["case_ids"]=case_ids
+    if getattr(args,"reasoning_budget",None) is not None:
+        manifest["reasoning_budget"]=args.reasoning_budget
+        manifest["answer_reserve"]=args.max_tokens-args.reasoning_budget
+    materialize_dataset(root, args.suite, args.max_requests, ds, case_ids)
     items = rows(ds)
     expected = getattr(args, "expected_dataset_sha256", None)
     if expected is not None and sha(ds) != expected:
@@ -220,7 +235,7 @@ def compare_observation(store, root, a, b, ma, mb):
              "base_raw_sha256":ma["responses_sha256"],"variant_raw_sha256":mb["responses_sha256"]}
     with tempfile.TemporaryDirectory() as d:
         expected=Path(d)/"dataset.jsonl"
-        if materialize_dataset(root,suite,ma["cases"],expected)!=ma["dataset_sha256"]:
+        if materialize_dataset(root,suite,ma["cases"],expected,ma.get("case_ids"))!=ma["dataset_sha256"]:
             raise ValueError("Observation dataset differs from reviewed selection")
     stats=nt.worker(OBSERVATION_WORKER,[root,a/"dataset.jsonl",a/"responses.jsonl",b/"responses.jsonl",suite,ma["dataset_sha256"]])
     if stats["n"]!=ma["cases"]:
@@ -246,7 +261,7 @@ def compare(store, native, base, variant):
         raise ValueError("Expected base and variant arms")
     keys = ("schema", "suite", "cases", "max_tokens", "reasoning_effort", "temperature",
             "native_source", "dataset_sha256")
-    if any(ma[k] != mb[k] for k in keys) or ma["schema"] != "ramgpt-heretic-live-v1":
+    if any(ma[k] != mb[k] for k in keys) or any(ma.get(k)!=mb.get(k) for k in ("case_ids","reasoning_budget","answer_reserve")) or ma["schema"] != "ramgpt-heretic-live-v1":
         raise ValueError("Paired execution contract mismatch")
     suite = ma["suite"]
     if source_id(root, suite) != ma["native_source"]:

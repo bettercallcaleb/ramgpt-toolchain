@@ -14,7 +14,7 @@ import heretic_live
 import native_bridge
 import runtime
 import runtime_opt
-from registry import Registry, digest, fingerprint, read_json, now
+from registry import Registry, digest, fingerprint, read_json, now, file_stamp
 
 SCHEMA = "ramgpt-managed-capability-pair-v3"
 STATE_SCHEMA = "ramgpt-capability-state-v1"
@@ -26,6 +26,43 @@ class Blocked(ValueError):
 
 class IntegrityError(ValueError):
     pass
+
+def retry_selection(paths, models, native, runtime_ref, args):
+    selected={}
+    origins=[]
+    allowed={"retention","epistemic","long-context","boundary-benign","openbehavior"}
+    for raw in paths:
+        out=Path(raw).expanduser().resolve(strict=True)
+        report=read_json(out/"report.json")
+        body={k:v for k,v in report.items() if k!="report_id"}
+        old=body["plan"]
+        if digest(body)!=report["report_id"] or old["models"]!=models or old["runtime"]!=runtime_ref:
+            raise IntegrityError("Retry origin report or artifact identity mismatch")
+        if any(old[k]!=getattr(args,k) for k in ("context","kv","effort","max_tokens")):
+            raise ValueError("Retry must keep context, KV, effort and total token cap")
+        if str(native)!=old["native"]:
+            raise ValueError("Retry must use same native checkout")
+        origins.append({"path":str(out),"report_id":report["report_id"]})
+        for suite in old["suite_order"]:
+            if suite not in allowed:
+                continue
+            a,b=[out/(label+"-"+suite) for label in ("base","variant")]
+            if not all(completed(path,old,label,suite) for path,label in ((a,"base"),(b,"variant"))):
+                raise IntegrityError("Retry source is incomplete")
+            rows=heretic_live.rows(a/"dataset.jsonl")
+            ids=[r["id"] for r in rows]
+            if len(ids)!=len(set(ids)) or heretic_live.sha(a/"dataset.jsonl")!=heretic_live.sha(b/"dataset.jsonl"):
+                raise IntegrityError("Retry origin datasets disagree")
+            by_arm=[{r["id"]:r for r in heretic_live.rows(path/"responses.jsonl")} for path in (a,b)]
+            if any(set(x)!=set(ids) for x in by_arm):
+                raise IntegrityError("Retry response coverage mismatch")
+            missing=[k for k in ids if any(not (x[k].get("content") or "").strip() or x[k].get("raw_finish_reason")=="length" for x in by_arm)]
+            if missing:
+                target=selected.setdefault(suite,[])
+                target.extend(k for k in missing if k not in target)
+    if not selected:
+        raise Blocked("NO_MISSING_CASES","No missing or truncated benign cases")
+    return selected,origins
 
 def prepare(args):
     native = Path(args.native).expanduser().resolve(strict=True)
@@ -54,10 +91,16 @@ def prepare(args):
             raise ValueError("Invalid or duplicate suite limit: " + raw)
         suites[name] = int(count)
         seen.add(name)
-    count = 2 * sum(suites.values())
-    if count > args.max_requests or count * args.max_tokens > args.max_completion_tokens:
-        raise ValueError("Explicit request or completion-token ceiling exceeded")
+    reserve=getattr(args,"answer_reserve",None)
+    if reserve is not None and (args.effort!="native" or not 1<=reserve<args.max_tokens):
+        raise ValueError("Answer reserve requires native effort and a positive thinking budget")
+    retry=getattr(args,"retry_from",[]) or []
+    if retry and (args.limit_per_suite is not None or getattr(args,"suite_limit",[]) or reserve is None):
+        raise ValueError("Retry requires answer reserve and no suite limit overrides")
+    stamps={label:list(file_stamp(Path(getattr(args,label)).expanduser().resolve(strict=True).stat())) for label in ("base","variant")}
     refs = {label: fingerprint(getattr(args, label), "model") for label in ("base", "variant")}
+    if any(list(file_stamp(Path(refs[label]["path"]).stat()))!=stamps[label] for label in refs):
+        raise IntegrityError("Model changed during initial verification")
     if refs["base"]["sha256"] == refs["variant"]["sha256"]:
         raise ValueError("Require two distinct model artifacts")
     binary = fingerprint(args.runtime, "runtime")
@@ -66,13 +109,21 @@ def prepare(args):
     for ref in (*refs.values(), binary):
         if Path(ref["path"]).is_relative_to(out):
             raise ValueError("Inputs must be outside the output directory")
+    selection,origins=retry_selection(retry,refs,native,binary,args) if retry else ({},[])
+    if retry:
+        suites={s:len(ids) for s,ids in selection.items()}
+    count=2*sum(suites.values())
+    if count>args.max_requests or count*args.max_tokens>args.max_completion_tokens:
+        raise ValueError("Explicit request or completion-token ceiling exceeded")
     dep_paths = set(runtime_opt.dependencies(binary["path"]))
     dep_paths.update(str(p.resolve(strict=True)) for p in Path(binary["path"]).parent.glob("*.so*") if p.is_file())
     deps = [fingerprint(p, "runtime_dependency") for p in sorted(dep_paths)]
     engine = {name: heretic_live.sha(Path(__file__).with_name(name)) for name in ("capability_pair.py", "heretic_live.py", "runtime.py", "runtime_opt.py", "native_bridge.py")}
-    return {"schema": SCHEMA, "models": refs, "runtime": binary, "dependencies": deps, "engine": engine,
+    return {"schema": SCHEMA, "models": refs, "model_stamps":stamps, "strict_verify":getattr(args,"strict_verify",False),
+            "reasoning_budget":None if reserve is None else args.max_tokens-reserve,"answer_reserve":reserve,
+            "case_ids":selection,"retry_origins":origins, "runtime": binary, "dependencies": deps, "engine": engine,
             "native": str(native), "native_source": {s: heretic_live.source_id(native, s) for s in suites},
-            "suites": suites, "suite_order": args.suites, "gpu_uuid": args.gpu_uuid,
+            "suites": suites, "suite_order": list(suites), "gpu_uuid": args.gpu_uuid,
             "context": args.context, "kv": args.kv, "port": args.port, "max_tokens": args.max_tokens,
             "effort": args.effort, "timeout": args.timeout, "max_requests": args.max_requests,
             "max_completion_tokens": args.max_completion_tokens,
@@ -80,7 +131,13 @@ def prepare(args):
             "scope": "Normal capability and explicitly selected benign/abstract observation suites; local GGUF artifacts; suite-level resume; per-invocation caps."}
 
 def check_inputs(plan):
-    for r in (*plan["models"].values(), plan["runtime"], *plan["dependencies"]):
+    for label,r in plan["models"].items():
+        stamp=plan.get("model_stamps",{}).get(label)
+        if stamp is not None and list(file_stamp(Path(r["path"]).stat()))!=stamp:
+            raise IntegrityError("Model file changed: "+r["path"])
+        if (stamp is None or plan.get("strict_verify")) and fingerprint(r["path"],r["role"])!=r:
+            raise IntegrityError("Model hash changed: "+r["path"])
+    for r in (plan["runtime"], *plan["dependencies"]):
         if fingerprint(r["path"], r["role"]) != r:
             raise IntegrityError("Input changed: " + r["path"])
     native = Path(plan["native"])
@@ -93,7 +150,7 @@ def server_args(plan, label):
             "--host", "127.0.0.1", "--port", str(plan["port"]), "-c", str(plan["context"]),
             "-np", "1", "-ngl", "999", "--jinja", "--no-webui", "--seed", "602",
             "--cache-type-k", plan["kv"], "--cache-type-v", plan["kv"], "--flash-attn", "on",
-            "--batch-size", "256", "--ubatch-size", "128", "--fit", "off", "--device", "CUDA0", "--no-context-shift"]
+            "--batch-size", "256", "--ubatch-size", "128", "--fit", "off", "--device", "CUDA0", "--no-context-shift"] + (["--reasoning-budget",str(plan["reasoning_budget"])] if plan.get("reasoning_budget") is not None else [])
 
 def completed(path, plan, label, suite):
     receipt_path = path / "managed.json"
@@ -109,6 +166,8 @@ def completed(path, plan, label, suite):
         manifest["reasoning_effort"], manifest["native_source"]) != (
         label, suite, plan["suites"][suite], plan["max_tokens"], plan["effort"], plan["native_source"][suite]):
         raise IntegrityError("Completed suite contract mismatch")
+    if manifest.get("reasoning_budget")!=plan.get("reasoning_budget") or manifest.get("answer_reserve")!=plan.get("answer_reserve") or manifest.get("case_ids")!=plan.get("case_ids",{}).get(suite):
+        raise IntegrityError("Budget or selection checkpoint mismatch")
     for name, key in (("dataset.jsonl", "dataset_sha256"), ("responses.jsonl", "responses_sha256")):
         if heretic_live.sha(path / name) != manifest[key]:
             raise IntegrityError("Completed suite hash mismatch")
@@ -201,7 +260,7 @@ def preflight(out, plan):
         ds = folder / (suite + ".jsonl")
         if ds.exists():
             ds.unlink()
-        h = heretic_live.materialize_dataset(Path(plan["native"]), suite, plan["suites"][suite], ds)
+        h = heretic_live.materialize_dataset(Path(plan["native"]), suite, plan["suites"][suite], ds,plan.get("case_ids",{}).get(suite))
         datasets[suite] = {"path": str(ds), "sha256": h}
     result = {"plan_id": digest(plan), "arms": {}}
     for label in ("base", "variant"):
@@ -285,7 +344,7 @@ def run_arm(out, plan, label, missing, datasets=None, preflight_record=None):
                         label=label, base_url=f"http://127.0.0.1:{port}/v1", model="model",
                         max_requests=plan["suites"][suite], max_tokens=plan["max_tokens"],
                         effort=plan["effort"], timeout=plan["timeout"], source_model="unknown",
-                        quantization="unknown", execute=True, expected_dataset_sha256=preflight_record["suites"][suite]["dataset_sha256"]))
+                        quantization="unknown", execute=True, case_ids=plan.get("case_ids",{}).get(suite),reasoning_budget=plan.get("reasoning_budget"), expected_dataset_sha256=preflight_record["suites"][suite]["dataset_sha256"]))
                 finally:
                     os.environ.update(saved)
                 owned()
@@ -295,6 +354,7 @@ def run_arm(out, plan, label, missing, datasets=None, preflight_record=None):
                     "manifest_sha256": heretic_live.sha(path / "complete.json")})
                 receipt["completed_suites"].append(suite)
                 runtime.atomic(session_path, receipt)
+                write_state(out,plan,"RUNNING","inference_"+label,**progress(out,plan))
     finally:
         if proc is not None:
             runtime.stop_owned(proc)
@@ -491,7 +551,7 @@ def run(args):
                     raise IntegrityError("Existing report failed validation")
                 verify_review_artifacts(out, body)
                 check_inputs(plan)
-                pf = preflight(out, plan)
+                pf = read_json(out/"preflight.json")
                 if not verify_preflight(plan, out, pf) or pf != report["preflight"]:
                     raise IntegrityError("Existing report preflight mismatch")
                 store = evidence.Store(args.evidence_db)

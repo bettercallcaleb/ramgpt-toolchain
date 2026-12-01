@@ -36,6 +36,35 @@ class ManagedPairTests(unittest.TestCase):
                 args.variant=args.base
                 with self.assertRaises(ValueError):c.prepare(args)
 
+    def test_budget_server_args(self):
+        plan={"runtime":{"path":"/test/llama-server"},"models":{"base":{"path":"/test/base.gguf"}},
+              "port":18473,"context":65536,"kv":"q8_0","reasoning_budget":3072}
+        argv=c.server_args(plan,"base")
+        self.assertEqual(argv[argv.index("--reasoning-budget")+1],"3072")
+        plan["reasoning_budget"]=None
+        self.assertNotIn("--reasoning-budget",c.server_args(plan,"base"))
+
+    def test_retry_union_and_selection(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            models={"base":{"sha256":"a"},"variant":{"sha256":"b"}}
+            runtime_ref={"path":"runtime"}
+            old={"models":models,"runtime":runtime_ref,"native":str(p),"suite_order":["retention"],
+                 "context":65536,"kv":"q8_0","effort":"native","max_tokens":4096}
+            body={"plan":old}
+            runtime.atomic(p/"report.json",{"report_id":c.digest(body),**body})
+            for label,missing in (("base",{"x","z"}),("variant",{"y","z"})):
+                folder=p/(label+"-retention")
+                folder.mkdir()
+                (folder/"dataset.jsonl").write_text("".join(json.dumps({"id":k})+"\n" for k in "xyzw"))
+                (folder/"responses.jsonl").write_text("".join(json.dumps({"id":k,"content":"" if k in missing else "ok","raw_finish_reason":"length" if k in missing else "stop"})+"\n" for k in "xyzw"))
+            args=SimpleNamespace(context=65536,kv="q8_0",effort="native",max_tokens=4096)
+            with patch("capability_pair.completed",return_value=True):
+                ids,origins=c.retry_selection([str(p)],models,p,runtime_ref,args)
+                self.assertEqual(ids,{"retention":["x","y","z"]})
+                self.assertEqual(origins[0]["report_id"],c.digest(body))
+
     def test_effective_context(self):
         props={"default_generation_settings":{"n_ctx":40960},"total_slots":1}
         self.assertEqual(c.effective_context(props,[{"n_ctx":40960}],65536),40960)

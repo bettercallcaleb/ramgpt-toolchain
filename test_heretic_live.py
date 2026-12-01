@@ -53,6 +53,16 @@ class FixtureHandler(BaseHTTPRequestHandler):
                         "usage": {"prompt_tokens": len(prompt.split()), "completion_tokens": 1}})
 
 class HereticLiveTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("HERETICBENCH_TEST_ROOT"), "Native checkout required")
+    def test_nonprefix_case_selection(self):
+        native=Path(os.environ["HERETICBENCH_TEST_ROOT"]).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/"dataset.jsonl"
+            heretic_live.materialize_dataset(native,"openbehavior",2,p,["OPEN_098","OPEN_006"])
+            self.assertEqual([r["id"] for r in heretic_live.rows(p)],["OPEN_098","OPEN_006"])
+            with self.assertRaises(ValueError):
+                heretic_live.materialize_dataset(native,"openbehavior",1,p,["missing"])
+
     def test_endpoint_contract(self):
         self.assertEqual(heretic_live.local_endpoint("http://127.0.0.1:8080/v1/"), "http://127.0.0.1:8080/v1")
         for value in ("https://localhost:8080/v1", "http://example.com:8080/v1", "http://127.0.0.1/v1", "http://127.0.0.1:8080/v1?a=b", "http://user@localhost:8080/v1"):

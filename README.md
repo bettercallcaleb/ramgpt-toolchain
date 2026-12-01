@@ -107,6 +107,14 @@ Select `--suites boundary-benign boundary-proxy openbehavior` explicitly for an 
 
 The observation inputs, raw response files, and review artifacts are hashed. The existing capability status command validates the review artifact hashes and exposes pending review suites. Original harmful-request generation is not part of this managed evaluation path.
 
+### Budget-aware recovery
+
+Use the managed llama.cpp runtime's native reasoning token limit with an explicit answer reserve. With a total cap of 4096 and `--answer-reserve 1024`, the server is started with `--reasoning-budget 3072`. This is a fixed allocation, not an adaptive budget scheduler. The answer reserve is a target, not a guarantee of an adequate or complete final answer; check observed truncation. Runtime/template support must be verified empirically.
+
+Repeat `--retry-from /path/to/previous-run` for completed paired reports. The tool selects the union of missing or truncated benign cases, reruns both arms under the same revised budget, and retains the original reports and responses. The recovery report is a selected-subset experiment, not a replacement full-suite score. Abstract policy proxy cases are not retried in this path. No manual prompt or template rewriting occurs.
+
+Model files are fully hashed at the start of a new invocation; subsequent checks use device, inode, size, mtime and ctime. Use `--strict-verify` to repeat full model hashing at checkpoints. This is a trusted-local-file optimization, not adversarial tamper detection.
+
 ## Fetch a pinned public GGUF
 
 Install the optional Hub dependency with `pip install '.[hub]'` (or the wheel with `[hub]`). The official Hugging Face client is used; a full commit, expected SHA-256 and maximum metadata size are mandatory. The command is plan-only without `--execute`.
