@@ -16,7 +16,7 @@ TOOLS={
  'llama-autotune':({'autotune_source':'directory'},['runtime-prepare','runtime-compare']),
  'gguf-healer':({'native':'file','gguf_root':'directory'},['healer-compose','healer-import']),
  'exl3-first-mover':({'native':'file','backend':'directory'},['exl3-preflight','exl3-build','exl3-import','exl3-run','cross-compare']),
- 'hereticbench':({'native':'directory'},['heretic-run','heretic-compare','heretic-import'])
+ 'hereticbench':({'native':'directory'},['capability-pair','heretic-run','heretic-compare','heretic-import'])
 }
 
 OPTIONAL={'conceptladder':{'ifeval_root','deps','nltk_data'},'exl3-first-mover':{'python'},'llama-autotune':{'runtime'}}

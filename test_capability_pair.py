@@ -1,0 +1,70 @@
+import argparse
+import json
+import os
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import capability_pair as c
+import heretic_live
+import runtime
+
+class ManagedPairTests(unittest.TestCase):
+    def test_limits_and_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            native=root/"native"
+            native.mkdir()
+            for label,n in (("base",1),("variant",2)):
+                (root/(label+".gguf")).write_bytes(b"GGUF"+struct.pack("<IQQ",3,1,0)+bytes([n]))
+            binary=root/"llama-server"
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o700)
+            args=argparse.Namespace(native=str(native),out=str(root/"out"),base=str(root/"base.gguf"),variant=str(root/"variant.gguf"),runtime=str(binary),gpu_uuid="GPU-12345678-1234-1234-1234-123456789abc",context=65536,port=18473,max_tokens=512,timeout=120,suites=list(heretic_live.SUITES),limit_per_suite=None,max_requests=504,max_completion_tokens=504*512,effort="none",kv="q8_0",execute=False)
+            with patch("runtime_opt.dependencies",return_value=[]),patch("heretic_live.source_id",return_value={"fixture":"x"}):
+                plan=c.run(args)
+                self.assertEqual(plan["planned_requests"],504)
+                self.assertFalse((root/"out").exists())
+                args.max_requests=503
+                with self.assertRaises(ValueError):c.prepare(args)
+                args.max_requests=504
+                args.max_completion_tokens-=1
+                with self.assertRaises(ValueError):c.prepare(args)
+                args.max_completion_tokens+=1
+                args.variant=args.base
+                with self.assertRaises(ValueError):c.prepare(args)
+
+    def test_checkpoint_integrity(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            plan={"models":{"base":{"sha256":"abc"}},"suites":{"retention":1},"max_tokens":512,"effort":"native","native_source":{"retention":{"x":"y"}}}
+            self.assertFalse(c.completed(p,plan,"base","retention"))
+            (p/"dataset.jsonl").write_text("dataset")
+            (p/"responses.jsonl").write_text("responses")
+            manifest={"label":"base","suite":"retention","cases":1,"max_tokens":512,"reasoning_effort":"native","native_source":{"x":"y"},"dataset_sha256":heretic_live.sha(p/"dataset.jsonl"),"responses_sha256":heretic_live.sha(p/"responses.jsonl")}
+            runtime.atomic(p/"complete.json",manifest)
+            runtime.atomic(p/"managed.json",{"plan_id":c.digest(plan),"label":"base","suite":"retention","model_sha256":"abc","manifest_sha256":heretic_live.sha(p/"complete.json")})
+            self.assertTrue(c.completed(p,plan,"base","retention"))
+            (p/"responses.jsonl").write_text("tampered")
+            with self.assertRaises(ValueError):c.completed(p,plan,"base","retention")
+
+    def test_token_and_model_binding(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            plan={"models":{"base":{"path":"/test/model.gguf"}},"max_tokens":512,"context":1024}
+            row={"server_model_path":"/test/model.gguf","usage":{"prompt_tokens":100,"completion_tokens":400},"raw_finish_reason":"stop"}
+            f=p/"responses.jsonl"
+            f.write_text(json.dumps(row)+"\n")
+            self.assertEqual(c.verify_records(p,plan,"base")["completion_tokens"],400)
+            row["usage"]["completion_tokens"]=513
+            f.write_text(json.dumps(row)+"\n")
+            with self.assertRaises(ValueError):c.verify_records(p,plan,"base")
+            row["usage"]["completion_tokens"]=400
+            row["server_model_path"]="/other.gguf"
+            f.write_text(json.dumps(row)+"\n")
+            with self.assertRaises(ValueError):c.verify_records(p,plan,"base")
+
+if __name__=="__main__":
+    unittest.main()

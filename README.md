@@ -78,6 +78,21 @@ ramgpt tool-reports --tool hereticbench
 
 Without `--execute`, the command only plans. Supported suites are `retention`, `epistemic` and `long-context`. Use the same request cap, reasoning effort, output budget and dataset in both arms. The native runner and grader are reused; the comparison archives independently regraded evidence and paired statistics. This is a user-managed endpoint comparison, not verified model lineage, a managed GPU lease, or a causal ablation.
 
+## Managed local capability comparison
+
+Configure the native HereticBench checkout and a compatible llama-server, or supply their paths explicitly. Existing local single-file GGUF artifacts are registered and fingerprinted by the CLI. No model downloads, conversion, or modification occur.
+
+```bash
+ramgpt capability-pair --native /path/to/HereticBench --runtime /path/to/llama-server \
+  --base /path/to/a.gguf --variant /path/to/b.gguf --gpu-uuid GPU_UUID \
+  --out evaluation --context 65536 --max-tokens 1024 \
+  --max-requests 504 --max-completion-tokens 516096
+```
+
+Add `--execute` to authorize model loading and requests. The default normal-capability workload covers 120 retention/instruction cases, 120 epistemic cases and 12 synthetic long-context cases per arm. Use `--suites` to select a subset and `--limit-per-suite` for a prefix pilot. The latter is not a representative sample. Caps apply to each invocation, including explicit retries. The context and output budget must fit both models and the selected GPU; truncation is reported, not silently treated as successful reasoning.
+
+The command reuses the per-GPU lease, checks listener and model path identity, runs the native grader, stops only the owned server, verifies cleanup, and writes paired evidence to the configured database plus a report.json in the output directory. It checks file hashes and the exact plan before resuming. Repeat the identical command with `--execute --resume` to skip completed suites and retry interrupted suites; partial attempts are retained in attempts/. Resume is suite-level, not per-case. No causal training-lineage or equivalence claim is implied.
+
 ## Choose a configuration
 
 ```bash
