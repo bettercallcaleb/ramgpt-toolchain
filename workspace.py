@@ -16,7 +16,7 @@ TOOLS={
  'llama-autotune':({'autotune_source':'directory'},['runtime-prepare','runtime-compare']),
  'gguf-healer':({'native':'file','gguf_root':'directory'},['healer-compose','healer-import']),
  'exl3-first-mover':({'native':'file','backend':'directory'},['exl3-preflight','exl3-build','exl3-import','exl3-run','cross-compare']),
- 'hereticbench':({'native':'directory'},['heretic-import'])
+ 'hereticbench':({'native':'directory'},['heretic-run','heretic-compare','heretic-import'])
 }
 
 OPTIONAL={'conceptladder':{'ifeval_root','deps','nltk_data'},'exl3-first-mover':{'python'},'llama-autotune':{'runtime'}}
@@ -51,11 +51,11 @@ def catalog(config):
 def apply(args,config):
     action=args.action
     if action=='build' and hasattr(args,'format'):return
-    mapping={'build':'q4fit','healer-compose':'gguf-healer','healer-import':'gguf-healer','ladder-import':'conceptladder','exl3-run':'exl3-first-mover','exl3-build':'exl3-first-mover','exl3-preflight':'exl3-first-mover','exl3-import':'exl3-first-mover','heretic-import':'hereticbench','runtime-prepare':'llama-autotune','router-parity':'budgetfit','prepare':'budgetfit'}
+    mapping={'build':'q4fit','healer-compose':'gguf-healer','healer-import':'gguf-healer','ladder-import':'conceptladder','exl3-run':'exl3-first-mover','exl3-build':'exl3-first-mover','exl3-preflight':'exl3-first-mover','exl3-import':'exl3-first-mover','heretic-import':'hereticbench','heretic-run':'hereticbench','heretic-compare':'hereticbench','runtime-prepare':'llama-autotune','router-parity':'budgetfit','prepare':'budgetfit'}
     tool=mapping.get(action)
     if action=='weight-import' and args.kind!='recipe':tool=args.kind
     if tool is None:return
-    keys={'build':('native','quantizer','gguf_root'),'healer-compose':('native','gguf_root'),'healer-import':('native','gguf_root'),'ladder-import':('native',),'exl3-run':('native','backend','python'),'exl3-build':('native','backend','python'),'exl3-preflight':('native','backend'),'exl3-import':('native',),'heretic-import':('native',),'weight-import':('native',),'runtime-prepare':('autotune_source',),'router-parity':('evaluator',),'prepare':('evaluator',)}[action]
+    keys={'build':('native','quantizer','gguf_root'),'healer-compose':('native','gguf_root'),'healer-import':('native','gguf_root'),'ladder-import':('native',),'exl3-run':('native','backend','python'),'exl3-build':('native','backend','python'),'exl3-preflight':('native','backend'),'exl3-import':('native',),'heretic-import':('native',),'heretic-run':('native',),'heretic-compare':('native',),'weight-import':('native',),'runtime-prepare':('autotune_source',),'router-parity':('evaluator',),'prepare':('evaluator',)}[action]
     if action=='ladder-import' and getattr(args,'track','knowledge')=='ifeval':
         for k in ('ifeval_root','deps','nltk_data'):
             if getattr(args,k,None) is None:setattr(args,k,config.get(tool,{}).get(k))

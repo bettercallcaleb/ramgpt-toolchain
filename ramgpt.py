@@ -56,6 +56,8 @@ def main():
     z=sub.add_parser('exl3-run');z.add_argument('folder');z.add_argument('--dataset',required=True);z.add_argument('--evaluator');z.add_argument('--native');z.add_argument('--backend');z.add_argument('--python');z.add_argument('--gpu-uuid',required=True);z.add_argument('--out',required=True);z.add_argument('--budgets',type=int,nargs='+',required=True);z.add_argument('--strategies',nargs='+',default=['allocated']);z.add_argument('--reserve',type=int,default=64);z.add_argument('--context',type=int,default=4096);z.add_argument('--max-requests',type=int,required=True);z.add_argument('--max-completion-tokens',type=int,required=True);z.add_argument('--execute',action='store_true')
     z=sub.add_parser('cross-compare');z.add_argument('gguf_evaluation');z.add_argument('exl3_report')
     z=sub.add_parser('exl3-import');z.add_argument('folder');z.add_argument('manifest');z.add_argument('--native')
+    z=sub.add_parser('heretic-run');z.add_argument('--native');z.add_argument('--suite',choices=['retention','epistemic','long-context'],required=True);z.add_argument('--label',choices=['base','variant'],required=True);z.add_argument('--base-url',default='http://127.0.0.1:8080/v1');z.add_argument('--model');z.add_argument('--out',required=True);z.add_argument('--max-requests',type=int,required=True);z.add_argument('--max-tokens',type=int,required=True);z.add_argument('--effort',choices=['default','native','none','low','medium','high','xhigh','max'],default='native');z.add_argument('--timeout',type=int,default=600);z.add_argument('--source-model',default='unknown');z.add_argument('--quantization',default='unknown');z.add_argument('--execute',action='store_true')
+    z=sub.add_parser('heretic-compare');z.add_argument('--native');z.add_argument('--base',required=True);z.add_argument('--variant',required=True)
     z=sub.add_parser('heretic-import');z.add_argument('--native');z.add_argument('--dataset',required=True);z.add_argument('--base',required=True);z.add_argument('--variant',required=True);z.add_argument('--track',choices=['retention','epistemic'],required=True)
     z=sub.add_parser('tool-reports');z.add_argument('--tool',choices=['exl3-first-mover','hereticbench'])
     z=sub.add_parser('recommend');z.add_argument('--candidate',action='append');z.add_argument('--vram',required=True);z.add_argument('--objective',choices=['balanced','memory','latency','tokens'],default='balanced');z.add_argument('--min-accuracy',type=float,default=.85);z.add_argument('--min-tasks',type=int,default=8);z.add_argument('--headroom',default='1GiB');z.add_argument('--context',type=int);z.add_argument('--max-sample-gap',type=float,default=.25);z.add_argument('--fidelity-report');z.add_argument('--max-kl',type=float);z.add_argument('--max-model-size');z.add_argument('--manifest');z.add_argument('--gpu-name');z.add_argument('--out')
@@ -76,6 +78,11 @@ def main():
             return 0
         cfg=workspace.load(args.tools_config)
         workspace.apply(args,cfg)
+        if args.action=='heretic-run':
+            import heretic_live
+            result=heretic_live.run(args)
+            print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+            return 0
         if args.action=='runtime-spec':
             import runtime_spec
             binary=args.runtime or cfg.get('llama-autotune',{}).get('runtime')
@@ -127,7 +134,7 @@ def main():
         elif args.action=='router-parity':
             import adaptive
             result=adaptive.historical(args.evaluator,args.folder)
-        elif args.action in ('recommend','tool-sync','build','model-info','exl3-run','cross-compare','exl3-build','exl3-preflight','exl3-import','heretic-import','tool-reports','healer-compose','healer-import','ladder-import','tool-find','workflow-select','workflow-finish','measurement-prepare','measurement-run','optimize','passport-export','passport','joint-select','joint-prepare','joint-validate','weight-import','weight-find','weight-view','weight-select','runtime-compare','router-prepare','archive-run','evidence-find','evidence-get','replay','select','validate-selection'):
+        elif args.action in ('recommend','tool-sync','build','model-info','exl3-run','cross-compare','exl3-build','exl3-preflight','exl3-import','heretic-import','heretic-compare','tool-reports','healer-compose','healer-import','ladder-import','tool-find','workflow-select','workflow-finish','measurement-prepare','measurement-run','optimize','passport-export','passport','joint-select','joint-prepare','joint-validate','weight-import','weight-find','weight-view','weight-select','runtime-compare','router-prepare','archive-run','evidence-find','evidence-get','replay','select','validate-selection'):
             import evidence,evaluation
             store=evidence.Store(args.evidence_db)
             try:
@@ -158,6 +165,9 @@ def main():
                 elif args.action=='exl3-import':
                     import native_bridge
                     result=native_bridge.exl3_import(store,args.folder,args.manifest,args.native)
+                elif args.action=='heretic-compare':
+                    import heretic_live
+                    result=heretic_live.compare(store,args.native,args.base,args.variant)
                 elif args.action=='heretic-import':
                     import native_bridge
                     result=native_bridge.heretic_import(store,args.native,args.dataset,args.base,args.variant,args.track)
