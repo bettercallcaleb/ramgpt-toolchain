@@ -35,6 +35,21 @@ def local_endpoint(value):
         raise ValueError("Use an explicit local HTTP endpoint such as http://127.0.0.1:8080/v1")
     return value.rstrip("/")
 
+def materialize_dataset(root, suite, limit, ds):
+    name, count = SUITES[suite]
+    if name is None:
+        subprocess.run([sys.executable, "-E", str(root/"build_long_context.py"), "--out", str(ds),
+                        "--limit", str(limit)], cwd=root, check=True, timeout=60, stdout=subprocess.DEVNULL)
+    else:
+        items = rows(root/"data"/name)
+        if len(items) != count:
+            raise ValueError("Native dataset size mismatch")
+        ds.write_text("".join(json.dumps(q, ensure_ascii=True, sort_keys=True)+"\n" for q in items[:limit]), encoding="utf-8")
+    items = rows(ds)
+    if len(items) != limit or len({q["id"] for q in items}) != len(items) or any(q["track"] not in TRACKS[suite] for q in items):
+        raise ValueError("Native suite binding mismatch")
+    return sha(ds)
+
 def run(args):
     root = Path(args.native).resolve(strict=True)
     out = Path(args.out).expanduser().resolve()
@@ -56,17 +71,11 @@ def run(args):
     out.mkdir(parents=True, exist_ok=False)
     ds = out/"dataset.jsonl"
     result = out/"responses.jsonl"
-    if name is None:
-        subprocess.run([sys.executable, "-E", str(root/"build_long_context.py"), "--out", str(ds),
-                        "--limit", str(args.max_requests)], cwd=root, check=True, timeout=60, stdout=subprocess.DEVNULL)
-    else:
-        items = rows(root/"data"/name)
-        if len(items) != count:
-            raise ValueError("Native dataset size mismatch")
-        ds.write_text("".join(json.dumps(q, ensure_ascii=True, sort_keys=True)+"\n" for q in items[:args.max_requests]), encoding="utf-8")
+    materialize_dataset(root, args.suite, args.max_requests, ds)
     items = rows(ds)
-    if len(items) != args.max_requests or len({q["id"] for q in items}) != len(items) or any(q["track"] not in TRACKS[args.suite] for q in items):
-        raise ValueError("Native suite binding mismatch")
+    expected = getattr(args, "expected_dataset_sha256", None)
+    if expected is not None and sha(ds) != expected:
+        raise ValueError("Dataset differs from managed preflight")
     manifest["dataset_sha256"] = sha(ds)
     (out/"plan.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     command = [sys.executable, "-E", str(root/"run_benchmark.py"),

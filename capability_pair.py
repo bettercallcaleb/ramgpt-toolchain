@@ -16,7 +16,7 @@ import runtime
 import runtime_opt
 from registry import Registry, digest, fingerprint, read_json
 
-SCHEMA = "ramgpt-managed-capability-pair-v1"
+SCHEMA = "ramgpt-managed-capability-pair-v2"
 
 def prepare(args):
     native = Path(args.native).expanduser().resolve(strict=True)
@@ -38,6 +38,13 @@ def prepare(args):
     suites = {s: min(heretic_live.SUITES[s][1], args.limit_per_suite)
               if args.limit_per_suite is not None else heretic_live.SUITES[s][1]
               for s in args.suites}
+    seen = set()
+    for raw in getattr(args, "suite_limit", []):
+        name, sep, count = raw.partition("=")
+        if not sep or name not in suites or name in seen or not count.isdecimal() or not 1 <= int(count) <= heretic_live.SUITES[name][1]:
+            raise ValueError("Invalid or duplicate suite limit: " + raw)
+        suites[name] = int(count)
+        seen.add(name)
     count = 2 * sum(suites.values())
     if count > args.max_requests or count * args.max_tokens > args.max_completion_tokens:
         raise ValueError("Explicit request or completion-token ceiling exceeded")
@@ -98,21 +105,101 @@ def completed(path, plan, label, suite):
             raise ValueError("Completed suite hash mismatch")
     return True
 
-def verify_records(path, plan, label):
+def verify_records(path, plan, label, preflight=None):
     rows = heretic_live.rows(path / "responses.jsonl")
     expected = plan["models"][label]["path"]
+    capacity = plan["context"] if preflight is None else preflight["actual_context"]
     for row in rows:
         if row.get("server_model_path") != expected:
             raise ValueError("Native runner observed a different model path")
         u = row.get("usage") or {}
         p, c = u.get("prompt_tokens"), u.get("completion_tokens")
-        if type(p) is not int or type(c) is not int or p < 1 or c < 0 or c > plan["max_tokens"] or p + c > plan["context"]:
+        if type(p) is not int or type(c) is not int or p < 1 or c < 0 or c > plan["max_tokens"] or p + c > capacity:
             raise ValueError("Invalid token usage or context budget")
-    return {"cases": len(rows), "completion_tokens": sum(r["usage"]["completion_tokens"] for r in rows),
+    observed_delta = None
+    if preflight is not None:
+        suite = read_json(path / "complete.json")["suite"]
+        counts = preflight["suites"][suite]["prompt_tokens"]
+        observed_delta = max(abs(r["usage"]["prompt_tokens"] - counts[r["id"]]) for r in rows)
+    return {"cases": len(rows), "max_preflight_prompt_token_delta": observed_delta, "completion_tokens": sum(r["usage"]["completion_tokens"] for r in rows),
             "mean_completion_tokens": sum(r["usage"]["completion_tokens"] for r in rows)/len(rows),
             "truncated": sum(r.get("raw_finish_reason") == "length" for r in rows)}
 
-def run_arm(out, plan, label, missing):
+
+def effective_context(props, slots, requested):
+    ctx = props.get("default_generation_settings", {}).get("n_ctx")
+    if type(ctx) is not int or not 0 < ctx <= requested or props.get("total_slots") != 1:
+        raise ValueError("Missing or invalid runtime context capacity")
+    if not isinstance(slots, list) or len(slots) != 1 or slots[0].get("n_ctx") != ctx:
+        raise ValueError("Runtime slot and props context disagree")
+    return ctx
+
+def preflight_arm(plan, port, props, datasets):
+    capacity = effective_context(props, runtime.http(port, "/slots"), plan["context"])
+    suites = {}
+    for suite in plan["suite_order"]:
+        ds = datasets[suite]
+        counts = {}
+        for q in heretic_live.rows(Path(ds["path"])):
+            body = {"messages": q["messages"]}
+            if plan["effort"] == "none":
+                body.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+            template = runtime.http(port, "/apply-template", body, timeout=30)
+            prompt = template.get("prompt")
+            if not isinstance(prompt, str) or not prompt:
+                raise ValueError("Missing rendered chat template")
+            tokens = runtime.http(port, "/tokenize", {"content": prompt, "add_special": True, "parse_special": True}, timeout=30).get("tokens")
+            if not isinstance(tokens, list) or not tokens or any(type(t) is not int for t in tokens):
+                raise ValueError("Invalid tokenizer response")
+            counts[q["id"]] = len(tokens)
+        overflow = [k for k, n in counts.items() if n + plan["max_tokens"] >= capacity]
+        suites[suite] = {"dataset_sha256": ds["sha256"], "prompt_tokens": counts,
+                         "max_prompt_tokens": max(counts.values()), "overflow_ids": overflow}
+    return {"actual_context": capacity, "suites": suites}
+
+def verify_preflight(plan, out, result):
+    if result.get("plan_id") != digest(plan) or set(result.get("arms", {})) != {"base", "variant"}:
+        raise ValueError("Preflight plan mismatch")
+    for suite in plan["suite_order"]:
+        path = out / "datasets" / (suite + ".jsonl")
+        for label in ("base", "variant"):
+            arm = result["arms"][label]
+            rec = arm["suites"][suite]
+            if heretic_live.sha(path) != rec["dataset_sha256"]:
+                raise ValueError("Preflight dataset changed")
+            ids = {q["id"] for q in heretic_live.rows(path)}
+            counts = rec["prompt_tokens"]
+            ctx = arm["actual_context"]
+            if set(counts) != ids or len(ids) != plan["suites"][suite] or type(ctx) is not int or not 0 < ctx <= plan["context"] or any(type(n) is not int or n < 1 for n in counts.values()):
+                raise ValueError("Invalid preflight coverage")
+            overflow = [k for k, n in counts.items() if n + plan["max_tokens"] >= ctx]
+            if overflow != rec["overflow_ids"] or max(counts.values()) != rec["max_prompt_tokens"]:
+                raise ValueError("Invalid preflight capacity record")
+    return not any(s["overflow_ids"] for arm in result["arms"].values() for s in arm["suites"].values())
+
+def preflight(out, plan):
+    path = out / "preflight.json"
+    if path.exists():
+        result = read_json(path)
+        verify_preflight(plan, out, result)
+        return result
+    folder = out / "datasets"
+    folder.mkdir(exist_ok=True)
+    datasets = {}
+    for suite in plan["suite_order"]:
+        ds = folder / (suite + ".jsonl")
+        if ds.exists():
+            ds.unlink()
+        h = heretic_live.materialize_dataset(Path(plan["native"]), suite, plan["suites"][suite], ds)
+        datasets[suite] = {"path": str(ds), "sha256": h}
+    result = {"plan_id": digest(plan), "arms": {}}
+    for label in ("base", "variant"):
+        result["arms"][label] = run_arm(out, plan, label, [], datasets=datasets)
+    runtime.atomic(path, result)
+    verify_preflight(plan, out, result)
+    return result
+
+def run_arm(out, plan, label, missing, datasets=None, preflight_record=None):
     uuid, port = plan["gpu_uuid"], plan["port"]
     before = runtime.gpu_state().get(uuid)
     if not before or runtime.compute_apps(uuid) or before["used_mib"] > 512:
@@ -120,7 +207,8 @@ def run_arm(out, plan, label, missing):
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
-    log = out / (label + "-server.log")
+    phase = "preflight" if datasets is not None else "inference"
+    log = out / (label + "-" + phase + "-server.log")
     attempt = out / "attempts"
     attempt.mkdir(exist_ok=True)
     if log.exists():
@@ -129,7 +217,7 @@ def run_arm(out, plan, label, missing):
     sessions = out / "sessions"
     sessions.mkdir(exist_ok=True)
     session_path = sessions / (label + "-" + str(time.time_ns()) + ".json")
-    receipt = {"plan_id": digest(plan), "label": label, "gpu_before": before, "server_args": server_args(plan, label), "cleanup_verified": False, "completed_suites": []}
+    receipt = {"plan_id": digest(plan), "label": label, "phase": phase, "gpu_before": before, "server_args": server_args(plan, label), "cleanup_verified": False, "completed_suites": []}
     runtime.atomic(session_path, receipt)
     try:
         with log.open("x") as stream:
@@ -160,6 +248,18 @@ def run_arm(out, plan, label, missing):
             receipt["mapped_libraries"] = runtime.mapped_libraries(proc.pid, {"inputs": plan["dependencies"]})
             receipt["template_probe_sha256"] = digest(runtime.http(port, "/apply-template", {"messages": [{"role":"user","content":"Return only 42."}]}))
             runtime.atomic(session_path, receipt)
+            if datasets is not None:
+                result = preflight_arm(plan, port, props, datasets)
+                result["server_build"] = receipt["server_build"]
+                result["template_probe_sha256"] = receipt["template_probe_sha256"]
+                receipt["actual_context"] = result["actual_context"]
+                runtime.atomic(session_path, receipt)
+                return result
+            actual = effective_context(props, runtime.http(port, "/slots"), plan["context"])
+            if actual != preflight_record["actual_context"] or receipt["server_build"] != preflight_record["server_build"] or receipt["template_probe_sha256"] != preflight_record["template_probe_sha256"]:
+                raise ValueError("Runtime context, build, or template changed since preflight")
+            receipt["actual_context"] = actual
+            runtime.atomic(session_path, receipt)
             for suite in missing:
                 path = out / (label + "-" + suite)
                 if path.exists():
@@ -174,11 +274,11 @@ def run_arm(out, plan, label, missing):
                         label=label, base_url=f"http://127.0.0.1:{port}/v1", model="model",
                         max_requests=plan["suites"][suite], max_tokens=plan["max_tokens"],
                         effort=plan["effort"], timeout=plan["timeout"], source_model="unknown",
-                        quantization="unknown", execute=True))
+                        quantization="unknown", execute=True, expected_dataset_sha256=preflight_record["suites"][suite]["dataset_sha256"]))
                 finally:
                     os.environ.update(saved)
                 owned()
-                verify_records(path, plan, label)
+                verify_records(path, plan, label, preflight_record)
                 runtime.atomic(path / "managed.json", {"plan_id": digest(plan), "label": label, "suite": suite,
                     "model_sha256": plan["models"][label]["sha256"],
                     "manifest_sha256": heretic_live.sha(path / "complete.json")})
@@ -224,11 +324,18 @@ def run(args):
                 if not gpu or runtime.compute_apps(plan["gpu_uuid"]) or gpu["used_mib"] > 512:
                     raise ValueError("Selected GPU occupied or unavailable")
                 check_inputs(plan)
+                pf = preflight(out, plan)
+                compatible = verify_preflight(plan, out, pf)
+                if not compatible:
+                    raise ValueError("Context preflight blocked inference; inspect preflight.json and choose an explicit compatible suite limit")
+                if getattr(args, "preflight_only", False):
+                    check_inputs(plan)
+                    return {"status": "preflight_passed", "output": str(out), "plan_id": digest(plan), "preflight": pf, "completion_requests": 0}
                 for label in ("base", "variant"):
                     missing = [s for s in plan["suite_order"]
                                if not completed(out / (label + "-" + s), plan, label, s)]
                     if missing:
-                        run_arm(out, plan, label, missing)
+                        run_arm(out, plan, label, missing, preflight_record=pf["arms"][label])
                 check_inputs(plan)
             store = evidence.Store(args.evidence_db)
             try:
@@ -240,11 +347,11 @@ def run(args):
                             raise ValueError("Missing managed checkpoint")
                     r = heretic_live.compare(store, plan["native"], a, b)
                     reports[s] = {"report_id": r["report_id"], "paired_statistics": r["paired_statistics"],
-                                  "base_usage": verify_records(a, plan, "base"),
-                                  "variant_usage": verify_records(b, plan, "variant")}
+                                  "base_usage": verify_records(a, plan, "base", pf["arms"]["base"]),
+                                  "variant_usage": verify_records(b, plan, "variant", pf["arms"]["variant"])}
                 report = native_bridge.save(store, "hereticbench", {"plan_id": digest(plan),
                     "base_sha256": plan["models"]["base"]["sha256"], "variant_sha256": plan["models"]["variant"]["sha256"]},
-                    {"kind": "managed-normal-capability-pair", "plan": plan, "suites": reports, "runtime_sessions": [read_json(p) for p in sorted((out / "sessions").glob("*.json"))],
+                    {"kind": "managed-normal-capability-pair", "plan": plan, "preflight": pf, "suites": reports, "runtime_sessions": [read_json(p) for p in sorted((out / "sessions").glob("*.json"))],
                      "scope": "Local artifacts and runtime fingerprinted; no claim of matched training lineage or causal attribution."})
                 runtime.atomic(out / "report.json", report)
                 return {"status": "completed", "output": str(out), **report}

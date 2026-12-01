@@ -36,6 +36,31 @@ class ManagedPairTests(unittest.TestCase):
                 args.variant=args.base
                 with self.assertRaises(ValueError):c.prepare(args)
 
+    def test_effective_context(self):
+        props={"default_generation_settings":{"n_ctx":40960},"total_slots":1}
+        self.assertEqual(c.effective_context(props,[{"n_ctx":40960}],65536),40960)
+        for slots in ([],[{"n_ctx":65536}],[{"n_ctx":40960},{"n_ctx":40960}]):
+            with self.assertRaises(ValueError):c.effective_context(props,slots,65536)
+        with self.assertRaises(ValueError):c.effective_context(props,[{"n_ctx":40960}],32768)
+
+    def test_preflight_no_completions(self):
+        with tempfile.TemporaryDirectory() as d:
+            ds=Path(d)/"dataset.jsonl"
+            ds.write_text(json.dumps({"id":"x","messages":[{"role":"user","content":"Return only 42."}]})+"\n")
+            plan={"suite_order":["retention"],"context":65536,"max_tokens":512,"effort":"none"}
+            calls=[]
+            def api(port,path,body=None,timeout=5):
+                calls.append((path,body))
+                if path=="/slots":return [{"n_ctx":40960}]
+                if path=="/apply-template":return {"prompt":"text"}
+                if path=="/tokenize":return {"tokens":[1]*40500}
+                raise AssertionError(path)
+            with patch("runtime.http",side_effect=api):
+                r=c.preflight_arm(plan,18473,{"default_generation_settings":{"n_ctx":40960},"total_slots":1},{"retention":{"path":str(ds),"sha256":heretic_live.sha(ds)}})
+            self.assertEqual(r["suites"]["retention"]["overflow_ids"],["x"])
+            self.assertEqual([p for p,b in calls],["/slots","/apply-template","/tokenize"])
+            self.assertEqual(calls[1][1]["chat_template_kwargs"],{"enable_thinking":False})
+
     def test_checkpoint_integrity(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)
