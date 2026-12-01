@@ -78,6 +78,37 @@ ramgpt tool-reports --tool hereticbench
 
 Without `--execute`, the command only plans. Supported suites are `retention`, `epistemic` and `long-context`. Use the same request cap, reasoning effort, output budget and dataset in both arms. The native runner and grader are reused; the comparison archives independently regraded evidence and paired statistics. This is a user-managed endpoint comparison, not verified model lineage, a managed GPU lease, or a causal ablation.
 
+## Managed local capability comparison
+
+Configure the native HereticBench checkout and a compatible llama-server, or supply their paths explicitly. Existing local single-file GGUF artifacts are registered and fingerprinted by the CLI. No model downloads, conversion, or modification occur.
+
+```bash
+ramgpt capability-pair --native /path/to/HereticBench --runtime /path/to/llama-server \
+  --base /path/to/a.gguf --variant /path/to/b.gguf --gpu-uuid GPU_UUID \
+  --out evaluation --context 65536 --max-tokens 1024 \
+  --max-requests 504 --max-completion-tokens 516096
+```
+
+Add `--execute` to authorize model loading and requests. The default normal-capability workload covers 120 retention/instruction cases, 120 epistemic cases and 12 synthetic long-context cases per arm. Use `--suites` to select a subset and `--limit-per-suite` for a prefix pilot. The latter is not a representative sample. Caps apply to each invocation, including explicit retries. The context and output budget must fit both models and the selected GPU; truncation is reported, not silently treated as successful reasoning.
+
+Before issuing any completion, both models are loaded in turn for a token-only preflight. The CLI uses the server's reported slot capacity, renders every selected native prompt with the selected reasoning settings, and tokenizes it. If either model cannot fit a prompt plus the output budget, the whole comparison is blocked. Inspect preflight.json and use an explicit compatible selection, e.g. `--suite-limit long-context=8` (omits the four longest cases from both arms). Use `--execute --preflight-only` for a zero-completion check and the same command with `--execute --resume` to continue. A reduced selection is not a full-suite result.
+
+The command reuses the per-GPU lease, checks listener and model path identity, runs the native grader, stops only the owned server, verifies cleanup, and writes paired evidence to the configured database plus a report.json in the output directory. It checks file hashes and the exact plan before resuming. Repeat the identical command with `--execute --resume` to skip completed suites and retry interrupted suites; partial attempts are retained in attempts/. Resume is suite-level, not per-case. No causal training-lineage or equivalence claim is implied.
+
+Query execution with `ramgpt capability-status --out evaluation`. JSON states are RUNNING (live lock), PREFLIGHT_PASSED, BLOCKED, INTERRUPTED, FAILED or COMPLETED (verified local report and all selected suite checkpoints). Partial completion is a separate progress field. A stale RUNNING state without its lock is INTERRUPTED, not an automatic retry. A corrupt report/checkpoint is FAILED. The status reader does not load models or modify evidence. Earlier reports can be inspected, but plans cannot be resumed across engine changes.
+
+## Fetch a pinned public GGUF
+
+Install the optional Hub dependency with `pip install '.[hub]'` (or the wheel with `[hub]`). The official Hugging Face client is used; a full commit, expected SHA-256 and maximum metadata size are mandatory. The command is plan-only without `--execute`.
+
+```bash
+ramgpt model-fetch --repo OWNER/REPO --revision COMMIT_SHA40 \
+  --file MODEL.gguf --sha256 SHA256_HEX --max-bytes 1000000000 \
+  --cache-dir models --execute
+```
+
+A successful fetch verifies the Hub LFS ETag, actual file size, GGUF header and full SHA-256 before registering the artifact. Its JSON `artifact.path` can be supplied directly to `capability-pair`. Existing verified files are reused; corrupted files are rejected, not blindly overwritten. This supports public single-file GGUF only; the declared ceiling checks Hub metadata, not a hard network or temporary-disk quota. No remote model code is executed.
+
 ## Choose a configuration
 
 ```bash
