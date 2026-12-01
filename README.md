@@ -60,6 +60,24 @@ ramgpt run output/exl3/artifact --dataset measurement/tasks.json --gpu-uuid GPU_
 
 The source must be a local unquantized safetensors model directory. Configure First Mover's native manifest script, ExLlamaV3 checkout and a working Python environment. The initial EXL3 generation adapter supports Qwen3 chat templates only. Use the same dataset and native scoring settings for comparisons. This does not convert a safetensors source to GGUF automatically.
 
+## Paired capability evaluation (HereticBench v1.1 candidate)
+
+Configure `hereticbench.native` with the updated HereticBench checkout. Start a local OpenAI-compatible server for the base artifact. The toolchain does not start or download models in this path.
+
+```bash
+ramgpt heretic-run --suite long-context --label base --out context-base --max-requests 12 --max-tokens 128 --execute
+```
+
+Stop that server and start the variant with matching settings, then:
+
+```bash
+ramgpt heretic-run --suite long-context --label variant --out context-variant --max-requests 12 --max-tokens 128 --execute
+ramgpt heretic-compare --base context-base --variant context-variant
+ramgpt tool-reports --tool hereticbench
+```
+
+Without `--execute`, the command only plans. Supported suites are `retention`, `epistemic` and `long-context`. Use the same request cap, reasoning effort, output budget and dataset in both arms. The native runner and grader are reused; the comparison archives independently regraded evidence and paired statistics. This is a user-managed endpoint comparison, not verified model lineage, a managed GPU lease, or a causal ablation.
+
 ## Choose a configuration
 
 ```bash
@@ -81,7 +99,7 @@ Recommendations screen compatible existing observations, not arbitrary untested 
 | [llama-autotune](https://github.com/bettercallcaleb/llama-autotune) | Native runtime candidate planning and comparison |
 | GGUF-Healer | Native tensor composition and payload verification |
 | [EXL3 First Mover](https://github.com/bettercallcaleb/exl3-first-mover) | Metadata preflight, manifest, official backend conversion and Qwen3 generation |
-| [HereticBench](https://github.com/bettercallcaleb/HereticBench) | Paired historical retention, instruction and epistemic regrading |
+| [HereticBench](https://github.com/bettercallcaleb/HereticBench) | Native paired capability execution, long-context pilot and historical regrading |
 
 Use the [BudgetFit v0.6.0 release](https://github.com/bettercallcaleb/budgetfit/releases/tag/v0.6.0) for the pinned evaluator archive. The GGUF-Healer adapter requires an existing compatible local producer script; no standalone public Healer download is included in this release.
 
