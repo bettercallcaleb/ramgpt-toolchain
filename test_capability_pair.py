@@ -61,6 +61,43 @@ class ManagedPairTests(unittest.TestCase):
             self.assertEqual([p for p,b in calls],["/slots","/apply-template","/tokenize"])
             self.assertEqual(calls[1][1]["chat_template_kwargs"],{"enable_thinking":False})
 
+    def test_structured_states(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            plan={"suite_order":["retention"],"suites":{"retention":1},"planned_requests":2}
+            runtime.atomic(root/"plan.json",plan)
+            self.assertEqual(c.inspect(root)["code"],"LEGACY_OR_UNRECORDED_EXIT")
+            c.write_state(root,plan,"RUNNING","preflight")
+            self.assertEqual(c.inspect(root)["code"],"OWNER_LOCK_RELEASED")
+            with (root/".lock").open("w") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                self.assertEqual(c.inspect(root)["status"],"RUNNING")
+            c.write_state(root,plan,"BLOCKED","preflight","CONTEXT_OVERFLOW")
+            self.assertEqual(c.inspect(root)["code"],"CONTEXT_OVERFLOW")
+            c.write_state(root,plan,"INTERRUPTED","inference_base","SIGNAL_INTERRUPTED")
+            self.assertEqual(c.inspect(root)["status"],"INTERRUPTED")
+            c.write_state(root,plan,"FAILED","report","PHASE_FAILED")
+            self.assertEqual(c.inspect(root)["status"],"FAILED")
+            c.write_state(root,plan,"COMPLETED","report","REPORT_COMMITTED")
+            self.assertEqual(c.inspect(root)["code"],"EVIDENCE_INVALID")
+            c.write_state(root,plan,"PREFLIGHT_PASSED","preflight")
+            self.assertEqual(c.inspect(root)["status"],"PREFLIGHT_PASSED")
+            runtime.atomic(root/"report.json",{"report_id":"bad","plan":plan})
+            self.assertEqual(c.inspect(root)["code"],"EVIDENCE_INVALID")
+
+    def test_blocked_preflight_records_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            plan={"models":{},"runtime":{},"dependencies":[],"gpu_uuid":"fixture","suite_order":[],"suites":{},"planned_requests":0}
+            args=argparse.Namespace(db=str(root/"registry.sqlite"))
+            from contextlib import nullcontext
+            from unittest.mock import MagicMock
+            with patch("capability_pair.Registry",return_value=MagicMock()),patch("runtime.lease",return_value=nullcontext()),patch("runtime.gpu_state",return_value={"fixture":{"used_mib":0}}),patch("runtime.compute_apps",return_value=[]),patch("capability_pair.check_inputs"),patch("capability_pair.preflight",return_value={}),patch("capability_pair.verify_preflight",return_value=False):
+                with self.assertRaises(c.Blocked):c.execute_locked(args,root,plan)
+            state=json.loads((root/"status.json").read_text())
+            self.assertEqual((state["status"],state["code"]),("BLOCKED","CONTEXT_OVERFLOW"))
+
     def test_checkpoint_integrity(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)

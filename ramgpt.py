@@ -57,6 +57,8 @@ def main():
     z=sub.add_parser('cross-compare');z.add_argument('gguf_evaluation');z.add_argument('exl3_report')
     z=sub.add_parser('exl3-import');z.add_argument('folder');z.add_argument('manifest');z.add_argument('--native')
     z=sub.add_parser('heretic-run');z.add_argument('--native');z.add_argument('--suite',choices=['retention','epistemic','long-context'],required=True);z.add_argument('--label',choices=['base','variant'],required=True);z.add_argument('--base-url',default='http://127.0.0.1:8080/v1');z.add_argument('--model');z.add_argument('--out',required=True);z.add_argument('--max-requests',type=int,required=True);z.add_argument('--max-tokens',type=int,required=True);z.add_argument('--effort',choices=['default','native','none','low','medium','high','xhigh','max'],default='native');z.add_argument('--timeout',type=int,default=600);z.add_argument('--source-model',default='unknown');z.add_argument('--quantization',default='unknown');z.add_argument('--execute',action='store_true')
+    z=sub.add_parser('model-fetch');z.add_argument('--repo',required=True);z.add_argument('--revision',required=True);z.add_argument('--file',required=True);z.add_argument('--sha256',required=True);z.add_argument('--max-bytes',type=int,required=True);z.add_argument('--cache-dir',required=True);z.add_argument('--execute',action='store_true')
+    z=sub.add_parser('capability-status');z.add_argument('--out',required=True)
     z=sub.add_parser('capability-pair');z.add_argument('--native');z.add_argument('--runtime');z.add_argument('--base',required=True);z.add_argument('--variant',required=True);z.add_argument('--gpu-uuid',required=True);z.add_argument('--out',required=True);z.add_argument('--suites',nargs='+',choices=['retention','epistemic','long-context'],default=['retention','epistemic','long-context']);z.add_argument('--limit-per-suite',type=int);z.add_argument('--suite-limit',action='append',default=[],metavar='SUITE=N');z.add_argument('--preflight-only',action='store_true');z.add_argument('--context',type=int,default=65536);z.add_argument('--port',type=int,default=18473);z.add_argument('--kv',choices=['f16','q8_0'],default='q8_0');z.add_argument('--max-requests',type=int,required=True);z.add_argument('--max-completion-tokens',type=int,required=True);z.add_argument('--max-tokens',type=int,required=True);z.add_argument('--effort',choices=['native','none'],default='native');z.add_argument('--timeout',type=int,default=120);z.add_argument('--execute',action='store_true');z.add_argument('--resume',action='store_true')
     z=sub.add_parser('heretic-compare');z.add_argument('--native');z.add_argument('--base',required=True);z.add_argument('--variant',required=True)
     z=sub.add_parser('heretic-import');z.add_argument('--native');z.add_argument('--dataset',required=True);z.add_argument('--base',required=True);z.add_argument('--variant',required=True);z.add_argument('--track',choices=['retention','epistemic'],required=True)
@@ -79,12 +81,38 @@ def main():
             return 0
         cfg=workspace.load(args.tools_config)
         workspace.apply(args,cfg)
+        if args.action=='model-fetch':
+            import model_fetch
+            try:result=model_fetch.run(args)
+            except model_fetch.FetchBlocked as e:
+                result={'status':'BLOCKED','code':e.code,'message':str(e)}
+            except KeyboardInterrupt:
+                print(json.dumps({'status':'INTERRUPTED','code':'SIGNAL_INTERRUPTED'}))
+                return 130
+            except Exception as e:
+                result={'status':'FAILED','code':'FETCH_FAILED','error_type':type(e).__name__,'message':str(e)}
+            print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+            return 0 if result['status'] in ('PLANNED','COMPLETED') else 1
+        if args.action=='capability-status':
+            import capability_pair
+            result=capability_pair.inspect(args.out)
+            print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
+            return 0 if result['status'] in ('RUNNING','COMPLETED','PREFLIGHT_PASSED') else 1
         if args.action=='capability-pair':
             import capability_pair
             args.native=args.native or cfg.get('hereticbench',{}).get('native')
             args.runtime=args.runtime or cfg.get('llama-autotune',{}).get('runtime')
             if not args.native or not args.runtime:raise ValueError('Supply --native and --runtime or configure native paths')
-            result=capability_pair.run(args)
+            try:result=capability_pair.run(args)
+            except capability_pair.Blocked as e:
+                print(json.dumps({'status':'BLOCKED','code':e.code,'message':str(e),'output':args.out},ensure_ascii=False))
+                return 1
+            except KeyboardInterrupt:
+                print(json.dumps({'status':'INTERRUPTED','code':'SIGNAL_INTERRUPTED','output':args.out}))
+                return 130
+            except Exception as e:
+                print(json.dumps({'status':'FAILED','code':'EXECUTION_FAILED','message':str(e),'output':args.out},ensure_ascii=False))
+                return 1
             print(json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False))
             return 0
         if args.action=='heretic-run':

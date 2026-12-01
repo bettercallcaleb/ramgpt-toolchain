@@ -95,6 +95,20 @@ Before issuing any completion, both models are loaded in turn for a token-only p
 
 The command reuses the per-GPU lease, checks listener and model path identity, runs the native grader, stops only the owned server, verifies cleanup, and writes paired evidence to the configured database plus a report.json in the output directory. It checks file hashes and the exact plan before resuming. Repeat the identical command with `--execute --resume` to skip completed suites and retry interrupted suites; partial attempts are retained in attempts/. Resume is suite-level, not per-case. No causal training-lineage or equivalence claim is implied.
 
+Query execution with `ramgpt capability-status --out evaluation`. JSON states are RUNNING (live lock), PREFLIGHT_PASSED, BLOCKED, INTERRUPTED, FAILED or COMPLETED (verified local report and all selected suite checkpoints). Partial completion is a separate progress field. A stale RUNNING state without its lock is INTERRUPTED, not an automatic retry. A corrupt report/checkpoint is FAILED. The status reader does not load models or modify evidence. Earlier reports can be inspected, but plans cannot be resumed across engine changes.
+
+## Fetch a pinned public GGUF
+
+Install the optional Hub dependency with `pip install '.[hub]'` (or the wheel with `[hub]`). The official Hugging Face client is used; a full commit, expected SHA-256 and maximum metadata size are mandatory. The command is plan-only without `--execute`.
+
+```bash
+ramgpt model-fetch --repo OWNER/REPO --revision COMMIT_SHA40 \
+  --file MODEL.gguf --sha256 SHA256_HEX --max-bytes 1000000000 \
+  --cache-dir models --execute
+```
+
+A successful fetch verifies the Hub LFS ETag, actual file size, GGUF header and full SHA-256 before registering the artifact. Its JSON `artifact.path` can be supplied directly to `capability-pair`. Existing verified files are reused; corrupted files are rejected, not blindly overwritten. This supports public single-file GGUF only; the declared ceiling checks Hub metadata, not a hard network or temporary-disk quota. No remote model code is executed.
+
 ## Choose a configuration
 
 ```bash

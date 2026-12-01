@@ -25,7 +25,8 @@ Issues = "https://github.com/bettercallcaleb/ramgpt-toolchain/issues"
 [project.optional-dependencies]
 fidelity = ["numpy>=1.26"]
 gpu = ["nvidia-ml-py>=12"]
-all = ["numpy>=1.26", "nvidia-ml-py>=12"]
+hub = ["huggingface_hub>=0.30,<3"]
+all = ["numpy>=1.26", "nvidia-ml-py>=12", "huggingface_hub>=0.30,<3"]
 
 [project.scripts]
 ramgpt = "ramgpt_toolchain.cli:main"

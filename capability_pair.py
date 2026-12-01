@@ -14,9 +14,18 @@ import heretic_live
 import native_bridge
 import runtime
 import runtime_opt
-from registry import Registry, digest, fingerprint, read_json
+from registry import Registry, digest, fingerprint, read_json, now
 
-SCHEMA = "ramgpt-managed-capability-pair-v2"
+SCHEMA = "ramgpt-managed-capability-pair-v3"
+STATE_SCHEMA = "ramgpt-capability-state-v1"
+
+class Blocked(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+class IntegrityError(ValueError):
+    pass
 
 def prepare(args):
     native = Path(args.native).expanduser().resolve(strict=True)
@@ -73,11 +82,11 @@ def prepare(args):
 def check_inputs(plan):
     for r in (*plan["models"].values(), plan["runtime"], *plan["dependencies"]):
         if fingerprint(r["path"], r["role"]) != r:
-            raise ValueError("Input changed: " + r["path"])
+            raise IntegrityError("Input changed: " + r["path"])
     native = Path(plan["native"])
     for s, expected in plan["native_source"].items():
         if heretic_live.source_id(native, s) != expected:
-            raise ValueError("Native source changed")
+            raise IntegrityError("Native source changed")
 
 def server_args(plan, label):
     return [plan["runtime"]["path"], "-m", plan["models"][label]["path"], "--alias", "model",
@@ -95,14 +104,14 @@ def completed(path, plan, label, suite):
     if receipt != {"plan_id": digest(plan), "label": label, "suite": suite,
                    "model_sha256": plan["models"][label]["sha256"],
                    "manifest_sha256": heretic_live.sha(path / "complete.json")}:
-        raise ValueError("Managed checkpoint mismatch")
+        raise IntegrityError("Managed checkpoint mismatch")
     if (manifest["label"], manifest["suite"], manifest["cases"], manifest["max_tokens"],
         manifest["reasoning_effort"], manifest["native_source"]) != (
         label, suite, plan["suites"][suite], plan["max_tokens"], plan["effort"], plan["native_source"][suite]):
-        raise ValueError("Completed suite contract mismatch")
+        raise IntegrityError("Completed suite contract mismatch")
     for name, key in (("dataset.jsonl", "dataset_sha256"), ("responses.jsonl", "responses_sha256")):
         if heretic_live.sha(path / name) != manifest[key]:
-            raise ValueError("Completed suite hash mismatch")
+            raise IntegrityError("Completed suite hash mismatch")
     return True
 
 def verify_records(path, plan, label, preflight=None):
@@ -111,16 +120,18 @@ def verify_records(path, plan, label, preflight=None):
     capacity = plan["context"] if preflight is None else preflight["actual_context"]
     for row in rows:
         if row.get("server_model_path") != expected:
-            raise ValueError("Native runner observed a different model path")
+            raise IntegrityError("Native runner observed a different model path")
         u = row.get("usage") or {}
         p, c = u.get("prompt_tokens"), u.get("completion_tokens")
         if type(p) is not int or type(c) is not int or p < 1 or c < 0 or c > plan["max_tokens"] or p + c > capacity:
-            raise ValueError("Invalid token usage or context budget")
+            raise IntegrityError("Invalid token usage or context budget")
     observed_delta = None
     if preflight is not None:
         suite = read_json(path / "complete.json")["suite"]
         counts = preflight["suites"][suite]["prompt_tokens"]
         observed_delta = max(abs(r["usage"]["prompt_tokens"] - counts[r["id"]]) for r in rows)
+    if observed_delta not in (None, 0):
+        raise IntegrityError("Observed prompt token count differs from preflight")
     return {"cases": len(rows), "max_preflight_prompt_token_delta": observed_delta, "completion_tokens": sum(r["usage"]["completion_tokens"] for r in rows),
             "mean_completion_tokens": sum(r["usage"]["completion_tokens"] for r in rows)/len(rows),
             "truncated": sum(r.get("raw_finish_reason") == "length" for r in rows)}
@@ -159,22 +170,22 @@ def preflight_arm(plan, port, props, datasets):
 
 def verify_preflight(plan, out, result):
     if result.get("plan_id") != digest(plan) or set(result.get("arms", {})) != {"base", "variant"}:
-        raise ValueError("Preflight plan mismatch")
+        raise IntegrityError("Preflight plan mismatch")
     for suite in plan["suite_order"]:
         path = out / "datasets" / (suite + ".jsonl")
         for label in ("base", "variant"):
             arm = result["arms"][label]
             rec = arm["suites"][suite]
             if heretic_live.sha(path) != rec["dataset_sha256"]:
-                raise ValueError("Preflight dataset changed")
+                raise IntegrityError("Preflight dataset changed")
             ids = {q["id"] for q in heretic_live.rows(path)}
             counts = rec["prompt_tokens"]
             ctx = arm["actual_context"]
             if set(counts) != ids or len(ids) != plan["suites"][suite] or type(ctx) is not int or not 0 < ctx <= plan["context"] or any(type(n) is not int or n < 1 for n in counts.values()):
-                raise ValueError("Invalid preflight coverage")
+                raise IntegrityError("Invalid preflight coverage")
             overflow = [k for k, n in counts.items() if n + plan["max_tokens"] >= ctx]
             if overflow != rec["overflow_ids"] or max(counts.values()) != rec["max_prompt_tokens"]:
-                raise ValueError("Invalid preflight capacity record")
+                raise IntegrityError("Invalid preflight capacity record")
     return not any(s["overflow_ids"] for arm in result["arms"].values() for s in arm["suites"].values())
 
 def preflight(out, plan):
@@ -203,7 +214,7 @@ def run_arm(out, plan, label, missing, datasets=None, preflight_record=None):
     uuid, port = plan["gpu_uuid"], plan["port"]
     before = runtime.gpu_state().get(uuid)
     if not before or runtime.compute_apps(uuid) or before["used_mib"] > 512:
-        raise ValueError("Selected GPU occupied or unavailable")
+        raise Blocked("GPU_UNAVAILABLE", "Selected GPU occupied or unavailable")
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
@@ -257,7 +268,7 @@ def run_arm(out, plan, label, missing, datasets=None, preflight_record=None):
                 return result
             actual = effective_context(props, runtime.http(port, "/slots"), plan["context"])
             if actual != preflight_record["actual_context"] or receipt["server_build"] != preflight_record["server_build"] or receipt["template_probe_sha256"] != preflight_record["template_probe_sha256"]:
-                raise ValueError("Runtime context, build, or template changed since preflight")
+                raise IntegrityError("Runtime context, build, or template changed since preflight")
             receipt["actual_context"] = actual
             runtime.atomic(session_path, receipt)
             for suite in missing:
@@ -292,7 +303,151 @@ def run_arm(out, plan, label, missing, datasets=None, preflight_record=None):
         receipt["cleanup_verified"] = bool(after and not runtime.compute_apps(uuid) and after["used_mib"] <= before["used_mib"] + 128)
         runtime.atomic(session_path, receipt)
         if not receipt["cleanup_verified"]:
-            raise ValueError("GPU did not return to baseline")
+            raise IntegrityError("GPU did not return to baseline")
+
+
+def progress(out, plan):
+    completed_suites = []
+    complete_requests = 0
+    for label in ("base", "variant"):
+        for suite in plan["suite_order"]:
+            path = out / (label + "-" + suite)
+            if completed(path, plan, label, suite):
+                completed_suites.append(label + "/" + suite)
+                complete_requests += plan["suites"][suite]
+    return {"completed_suites": completed_suites, "verified_requests": complete_requests,
+            "planned_requests": plan["planned_requests"], "partial": 0 < complete_requests < plan["planned_requests"]}
+
+def write_state(out, plan, status, phase, code=None, message=None, **extra):
+    state = {"schema": STATE_SCHEMA, "plan_id": digest(plan), "status": status,
+             "phase": phase, "code": code, "message": message, "updated_at": now(), **extra}
+    runtime.atomic(out / "status.json", state)
+    return state
+
+def inspect(out):
+    out = Path(out).expanduser().resolve()
+    if not out.is_dir():
+        return {"status": "BLOCKED", "code": "RUN_NOT_FOUND", "output": str(out)}
+    fd = None
+    locked = False
+    try:
+        if (out / ".lock").exists():
+            fd = os.open(out / ".lock", os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                pass
+        plan = read_json(out / "plan.json")
+        sp = out / "status.json"
+        state = read_json(sp) if sp.exists() else None
+        if state is not None and (state.get("schema") != STATE_SCHEMA or state.get("plan_id") != digest(plan)
+                                  or state.get("status") not in {"RUNNING","BLOCKED","INTERRUPTED","FAILED","PREFLIGHT_PASSED","COMPLETED"}):
+            raise IntegrityError("Invalid execution state record")
+        if fd is not None and not locked:
+            return {"status":"RUNNING","code":"ACTIVE_LOCK","phase":state.get("phase") if state else None,
+                    "plan_id":digest(plan),"output":str(out),"last_checkpoint_state":state}
+        verified = progress(out, plan)
+        report_path = out / "report.json"
+        if report_path.exists():
+            report = read_json(report_path)
+            rid = report.pop("report_id")
+            if rid != digest(report) or report.get("plan") != plan or verified["verified_requests"] != plan["planned_requests"]:
+                raise IntegrityError("Report or completion evidence mismatch")
+            if state is not None and state["status"] == "COMPLETED" and state.get("report_id") != rid:
+                raise IntegrityError("State report ID mismatch")
+            if state is None or state["status"] in ("RUNNING","COMPLETED"):
+                return {"status":"COMPLETED","code":"REPORT_VERIFIED","output":str(out),"plan_id":digest(plan),
+                        "report_id":rid,**verified,"evidence_database_verified":False}
+        if state is None and (out / "preflight.json").exists() and not verify_preflight(plan, out, read_json(out / "preflight.json")):
+            return {"status":"BLOCKED","code":"CONTEXT_OVERFLOW","output":str(out),"plan_id":digest(plan),**verified}
+        if state is None:
+            return {"status":"INTERRUPTED","code":"LEGACY_OR_UNRECORDED_EXIT","output":str(out),**verified,
+                    "plan_id":digest(plan),"cleanup_verified":False}
+        if state["status"] == "COMPLETED":
+            raise IntegrityError("Completed state has no valid report")
+        if state["status"] == "RUNNING":
+            state = {**state,"status":"INTERRUPTED","code":"OWNER_LOCK_RELEASED","cleanup_verified":False}
+        return {**state,**verified,"output":str(out)}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"status":"FAILED","code":"EVIDENCE_INVALID","message":str(exc),"output":str(out)}
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+def execute_locked(args, out, plan):
+    phase = "registry"
+    try:
+        write_state(out, plan, "RUNNING", phase)
+        reg = Registry(args.db)
+        try:
+            for r in (*plan["models"].values(), plan["runtime"], *plan["dependencies"]):
+                with reg.db:
+                    reg.remember(r)
+        finally:
+            reg.close()
+        phase = "gpu_lease"
+        write_state(out, plan, "RUNNING", phase)
+        with runtime.lease(plan["gpu_uuid"]):
+            gpu = runtime.gpu_state().get(plan["gpu_uuid"])
+            if not gpu or runtime.compute_apps(plan["gpu_uuid"]) or gpu["used_mib"] > 512:
+                raise Blocked("GPU_UNAVAILABLE", "Selected GPU occupied or unavailable")
+            phase = "input_verification"
+            write_state(out, plan, "RUNNING", phase)
+            check_inputs(plan)
+            phase = "preflight"
+            write_state(out, plan, "RUNNING", phase)
+            pf = preflight(out, plan)
+            if not verify_preflight(plan, out, pf):
+                raise Blocked("CONTEXT_OVERFLOW", "Context preflight blocked inference; inspect preflight.json and choose an explicit compatible suite limit")
+            if getattr(args, "preflight_only", False):
+                check_inputs(plan)
+                write_state(out, plan, "PREFLIGHT_PASSED", phase, **progress(out, plan))
+                return {"status": "preflight_passed", "output": str(out), "plan_id": digest(plan), "preflight": pf, "completion_requests": 0}
+            for label in ("base", "variant"):
+                phase = "inference_" + label
+                write_state(out, plan, "RUNNING", phase, **progress(out, plan))
+                missing = [s for s in plan["suite_order"] if not completed(out / (label + "-" + s), plan, label, s)]
+                if missing:
+                    run_arm(out, plan, label, missing, preflight_record=pf["arms"][label])
+            phase = "input_postcheck"
+            write_state(out, plan, "RUNNING", phase)
+            check_inputs(plan)
+        phase = "report"
+        write_state(out, plan, "RUNNING", phase, **progress(out, plan))
+        store = evidence.Store(args.evidence_db)
+        try:
+            reports = {}
+            for s in plan["suite_order"]:
+                a, b = [out / (label + "-" + s) for label in ("base", "variant")]
+                for path, label in ((a, "base"), (b, "variant")):
+                    if not completed(path, plan, label, s):
+                        raise IntegrityError("Missing managed checkpoint")
+                r = heretic_live.compare(store, plan["native"], a, b)
+                reports[s] = {"report_id": r["report_id"], "paired_statistics": r["paired_statistics"],
+                              "base_usage": verify_records(a, plan, "base", pf["arms"]["base"]),
+                              "variant_usage": verify_records(b, plan, "variant", pf["arms"]["variant"])}
+            report = native_bridge.save(store, "hereticbench", {"plan_id": digest(plan),
+                "base_sha256": plan["models"]["base"]["sha256"], "variant_sha256": plan["models"]["variant"]["sha256"]},
+                {"kind": "managed-normal-capability-pair", "plan": plan, "preflight": pf, "suites": reports,
+                 "runtime_sessions": [read_json(p) for p in sorted((out / "sessions").glob("*.json"))],
+                 "scope": "Local artifacts and runtime fingerprinted; no claim of matched training lineage or causal attribution."})
+            runtime.atomic(out / "report.json", report)
+            write_state(out, plan, "COMPLETED", phase, "REPORT_COMMITTED", report_id=report["report_id"], **progress(out, plan))
+            return {"status": "completed", "output": str(out), **report}
+        finally:
+            store.close()
+    except KeyboardInterrupt as exc:
+        write_state(out, plan, "INTERRUPTED", phase, "SIGNAL_INTERRUPTED", str(exc))
+        raise
+    except Blocked as exc:
+        write_state(out, plan, "BLOCKED", phase, exc.code, str(exc))
+        raise
+    except Exception as exc:
+        code = "EVIDENCE_INVALID" if isinstance(exc, IntegrityError) else (
+            "GPU_LEASE_FAILED" if phase == "gpu_lease" else "PHASE_FAILED")
+        write_state(out, plan, "FAILED", phase, code, str(exc), error_type=type(exc).__name__)
+        raise
 
 def run(args):
     plan = prepare(args)
@@ -301,62 +456,38 @@ def run(args):
         return {"status": "planned", "plan_id": digest(plan), "output": str(out), **plan}
     if args.resume:
         if not out.is_dir() or read_json(out / "plan.json") != plan:
-            raise ValueError("Resume requires the identical frozen plan")
+            raise Blocked("PLAN_MISMATCH", "Resume requires the identical frozen plan")
     else:
         out.mkdir(parents=True, exist_ok=False, mode=0o700)
         runtime.atomic(out / "plan.json", plan)
     fd = os.open(out / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Blocked("ACTIVE_RUN", "Run already holds its execution lock") from exc
         def interrupt(signum, frame):
             raise KeyboardInterrupt("Signal " + str(signum))
         previous = signal.signal(signal.SIGTERM, interrupt)
         try:
-            reg = Registry(args.db)
-            try:
-                for r in (*plan["models"].values(), plan["runtime"], *plan["dependencies"]):
-                    with reg.db:
-                        reg.remember(r)
-            finally:
-                reg.close()
-            with runtime.lease(plan["gpu_uuid"]):
-                gpu = runtime.gpu_state().get(plan["gpu_uuid"])
-                if not gpu or runtime.compute_apps(plan["gpu_uuid"]) or gpu["used_mib"] > 512:
-                    raise ValueError("Selected GPU occupied or unavailable")
+            if args.resume and (out / "report.json").exists():
+                report = read_json(out / "report.json")
+                body = {k:v for k,v in report.items() if k != "report_id"}
+                if digest(body) != report.get("report_id") or body.get("plan") != plan or progress(out, plan)["verified_requests"] != plan["planned_requests"]:
+                    raise IntegrityError("Existing report failed validation")
                 check_inputs(plan)
                 pf = preflight(out, plan)
-                compatible = verify_preflight(plan, out, pf)
-                if not compatible:
-                    raise ValueError("Context preflight blocked inference; inspect preflight.json and choose an explicit compatible suite limit")
-                if getattr(args, "preflight_only", False):
-                    check_inputs(plan)
-                    return {"status": "preflight_passed", "output": str(out), "plan_id": digest(plan), "preflight": pf, "completion_requests": 0}
-                for label in ("base", "variant"):
-                    missing = [s for s in plan["suite_order"]
-                               if not completed(out / (label + "-" + s), plan, label, s)]
-                    if missing:
-                        run_arm(out, plan, label, missing, preflight_record=pf["arms"][label])
-                check_inputs(plan)
-            store = evidence.Store(args.evidence_db)
-            try:
-                reports = {}
-                for s in plan["suite_order"]:
-                    a, b = [out / (label + "-" + s) for label in ("base", "variant")]
-                    for path, label in ((a, "base"), (b, "variant")):
-                        if not completed(path, plan, label, s):
-                            raise ValueError("Missing managed checkpoint")
-                    r = heretic_live.compare(store, plan["native"], a, b)
-                    reports[s] = {"report_id": r["report_id"], "paired_statistics": r["paired_statistics"],
-                                  "base_usage": verify_records(a, plan, "base", pf["arms"]["base"]),
-                                  "variant_usage": verify_records(b, plan, "variant", pf["arms"]["variant"])}
-                report = native_bridge.save(store, "hereticbench", {"plan_id": digest(plan),
-                    "base_sha256": plan["models"]["base"]["sha256"], "variant_sha256": plan["models"]["variant"]["sha256"]},
-                    {"kind": "managed-normal-capability-pair", "plan": plan, "preflight": pf, "suites": reports, "runtime_sessions": [read_json(p) for p in sorted((out / "sessions").glob("*.json"))],
-                     "scope": "Local artifacts and runtime fingerprinted; no claim of matched training lineage or causal attribution."})
-                runtime.atomic(out / "report.json", report)
-                return {"status": "completed", "output": str(out), **report}
-            finally:
-                store.close()
+                if not verify_preflight(plan, out, pf) or pf != report["preflight"]:
+                    raise IntegrityError("Existing report preflight mismatch")
+                store = evidence.Store(args.evidence_db)
+                try:
+                    if store.get(report["report_id"]) != body:
+                        raise IntegrityError("Existing report evidence mismatch")
+                finally:
+                    store.close()
+                write_state(out, plan, "COMPLETED", "report", "REPORT_VERIFIED", report_id=report["report_id"], **progress(out, plan))
+                return {"status":"completed","output":str(out),**report}
+            return execute_locked(args, out, plan)
         finally:
             signal.signal(signal.SIGTERM, previous)
     finally:
