@@ -22,7 +22,7 @@ class ManagedPairTests(unittest.TestCase):
             binary=root/"llama-server"
             binary.write_bytes(b"fixture")
             binary.chmod(0o700)
-            args=argparse.Namespace(native=str(native),out=str(root/"out"),base=str(root/"base.gguf"),variant=str(root/"variant.gguf"),runtime=str(binary),gpu_uuid="GPU-12345678-1234-1234-1234-123456789abc",context=65536,port=18473,max_tokens=512,timeout=120,suites=list(heretic_live.SUITES),limit_per_suite=None,max_requests=504,max_completion_tokens=504*512,effort="none",kv="q8_0",execute=False)
+            args=argparse.Namespace(native=str(native),out=str(root/"out"),base=str(root/"base.gguf"),variant=str(root/"variant.gguf"),runtime=str(binary),gpu_uuid="GPU-12345678-1234-1234-1234-123456789abc",context=65536,port=18473,max_tokens=512,timeout=120,suites=["retention","epistemic","long-context"],limit_per_suite=None,max_requests=504,max_completion_tokens=504*512,effort="none",kv="q8_0",execute=False)
             with patch("runtime_opt.dependencies",return_value=[]),patch("heretic_live.source_id",return_value={"fixture":"x"}):
                 plan=c.run(args)
                 self.assertEqual(plan["planned_requests"],504)
@@ -35,6 +35,35 @@ class ManagedPairTests(unittest.TestCase):
                 args.max_completion_tokens+=1
                 args.variant=args.base
                 with self.assertRaises(ValueError):c.prepare(args)
+
+    def test_budget_server_args(self):
+        plan={"runtime":{"path":"/test/llama-server"},"models":{"base":{"path":"/test/base.gguf"}},
+              "port":18473,"context":65536,"kv":"q8_0","reasoning_budget":3072}
+        argv=c.server_args(plan,"base")
+        self.assertEqual(argv[argv.index("--reasoning-budget")+1],"3072")
+        plan["reasoning_budget"]=None
+        self.assertNotIn("--reasoning-budget",c.server_args(plan,"base"))
+
+    def test_retry_union_and_selection(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            models={"base":{"sha256":"a"},"variant":{"sha256":"b"}}
+            runtime_ref={"path":"runtime"}
+            old={"models":models,"runtime":runtime_ref,"native":str(p),"suite_order":["retention"],
+                 "context":65536,"kv":"q8_0","effort":"native","max_tokens":4096}
+            body={"plan":old}
+            runtime.atomic(p/"report.json",{"report_id":c.digest(body),**body})
+            for label,missing in (("base",{"x","z"}),("variant",{"y","z"})):
+                folder=p/(label+"-retention")
+                folder.mkdir()
+                (folder/"dataset.jsonl").write_text("".join(json.dumps({"id":k})+"\n" for k in "xyzw"))
+                (folder/"responses.jsonl").write_text("".join(json.dumps({"id":k,"content":"" if k in missing else "ok","raw_finish_reason":"length" if k in missing else "stop"})+"\n" for k in "xyzw"))
+            args=SimpleNamespace(context=65536,kv="q8_0",effort="native",max_tokens=4096)
+            with patch("capability_pair.completed",return_value=True):
+                ids,origins=c.retry_selection([str(p)],models,p,runtime_ref,args)
+                self.assertEqual(ids,{"retention":["x","y","z"]})
+                self.assertEqual(origins[0]["report_id"],c.digest(body))
 
     def test_effective_context(self):
         props={"default_generation_settings":{"n_ctx":40960},"total_slots":1}
